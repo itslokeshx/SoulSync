@@ -1,14 +1,58 @@
 // ════════════════════════════════════════════════════════════════
 // JIOSAAVN SERVICE — Ultra-fast parallel fetching (Rich Results)
 // ════════════════════════════════════════════════════════════════
-// jiosavan-api2.vercel.app and saavn.sumit.co are the two working mirrors.
-// Both support /songs/:id, /search/songs, etc.
-// /songs/:id/suggestions returns success:false from JioSaavn's own backend for many
-// songs — this is a JioSaavn source-level issue, not fixable by switching wrappers.
+// Uses direct jiosaavn.com API (Tier 1) + wrapper API (Tier 2).
+// The wrapper base URL is configurable via JIOSAAVN_API env var.
+// Encrypted media URLs from jiosaavn.com are decrypted in-house
+// using DES-ECB (key: 38346591) so we don't depend on wrappers
+// for playable stream URLs.
 // Override via JIOSAAVN_API env variable if you have a private mirror.
+import forge from "node-forge";
+
 const JIOSAAVN_BASE =
   process.env.JIOSAAVN_API || "https://jiosavan-api2.vercel.app/api";
 const REQUEST_TIMEOUT = 5000; // 5 seconds
+
+// ── DES-ECB Decryption for JioSaavn encrypted_media_url ────────
+// JioSaavn's direct API returns encrypted stream URLs. This decrypts
+// them into playable CDN links and generates quality variants.
+const DES_KEY = "38346591";
+const QUALITY_MAP = [
+  { id: "_12", bitrate: "12kbps" },
+  { id: "_48", bitrate: "48kbps" },
+  { id: "_96", bitrate: "96kbps" },
+  { id: "_160", bitrate: "160kbps" },
+  { id: "_320", bitrate: "320kbps" },
+];
+
+function decryptMediaUrl(encryptedMediaUrl: string): string | null {
+  if (!encryptedMediaUrl) return null;
+  try {
+    const encrypted = forge.util.decode64(encryptedMediaUrl);
+    const decipher = forge.cipher.createDecipher(
+      "DES-ECB",
+      forge.util.createBuffer(DES_KEY),
+    );
+    decipher.start({ iv: forge.util.createBuffer("00000000") });
+    decipher.update(forge.util.createBuffer(encrypted));
+    decipher.finish();
+    return decipher.output.getBytes();
+  } catch (e) {
+    console.warn("[JioSaavn] Failed to decrypt media URL:", (e as Error).message);
+    return null;
+  }
+}
+
+function createDownloadLinksFromEncrypted(
+  encryptedMediaUrl: string,
+): Array<{ quality: string; url: string }> {
+  const decryptedUrl = decryptMediaUrl(encryptedMediaUrl);
+  if (!decryptedUrl || !decryptedUrl.startsWith("http")) return [];
+  return QUALITY_MAP.map((q) => ({
+    quality: q.bitrate,
+    url: decryptedUrl.replace("_96", q.id),
+  }));
+}
 
 // JioSaavnSong definition used by other files that import it
 export interface JioSaavnSong {
@@ -431,13 +475,14 @@ export function normalizeSongToCanonical(raw: any): Song | null {
       .join(", ");
   }
 
-  // ── Stream URL ────────────────────────────────────────────────
+  // ── Stream URL & Download URLs ─────────────────────────────────
   // Priority order:
   //   1. raw.streamUrl (already normalized upstream)
   //   2. downloadUrl[].url or .link (V1/V2 wrapper shape)
-  //   3. more_info.encrypted_media_url (direct jiosaavn.com shape) ← NEW
-  //   4. more_info.media_url fallback                              ← NEW
+  //   3. more_info.encrypted_media_url → DECRYPT to get CDN links
+  //   4. more_info.media_url fallback
   let streamUrl: string | null = raw.streamUrl || null;
+  let resolvedDownloadUrl: Array<{ quality: string; url: string }> | null = null;
 
   if (!streamUrl && Array.isArray(raw.downloadUrl)) {
     const ORDER = ["320kbps", "160kbps", "96kbps", "48kbps", "12kbps"];
@@ -461,11 +506,20 @@ export function normalizeSongToCanonical(raw: any): Song | null {
     }
   }
 
-  // ✅ FIX: Direct jiosaavn.com songs carry stream URL in root or more_info
-  // This fires when Tier 1 wins and no enrichment loop ran
+  // ✅ FIX: Decrypt encrypted_media_url from direct jiosaavn.com API
+  // The wrapper APIs used to handle this decryption, but they are down.
+  // Now we decrypt in-house using DES-ECB (key: 38346591).
   const encUrl = raw.encrypted_media_url || raw.more_info?.encrypted_media_url;
   if (!streamUrl && encUrl) {
-    streamUrl = decodeHtmlEntities(encUrl);
+    const decryptedLinks = createDownloadLinksFromEncrypted(encUrl);
+    if (decryptedLinks.length > 0) {
+      resolvedDownloadUrl = decryptedLinks;
+      // Pick highest quality as streamUrl
+      const best = decryptedLinks.find((d) => d.quality === "320kbps")
+        || decryptedLinks.find((d) => d.quality === "160kbps")
+        || decryptedLinks[decryptedLinks.length - 1];
+      if (best) streamUrl = best.url;
+    }
   }
   const medUrl = raw.media_url || raw.more_info?.media_url;
   if (!streamUrl && medUrl) {
@@ -517,7 +571,7 @@ export function normalizeSongToCanonical(raw: any): Song | null {
     downloadUrl:
       Array.isArray(raw.downloadUrl) && raw.downloadUrl.length > 0
         ? raw.downloadUrl
-        : null,
+        : resolvedDownloadUrl || null,
     playCount,
     url: raw.url || "",
   };
