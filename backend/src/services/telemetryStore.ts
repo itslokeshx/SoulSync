@@ -8,6 +8,8 @@ import { redisGet, redisSet } from "./redis.js";
 import { recordRecommendationEvent } from "./eventPipeline.js";
 import { normalizeSearchKey } from "./searchEnhancer.js";
 
+const MAX_TELEMETRY_ENTRIES = 5000;
+
 interface TelemetryMemoryCache {
   clicks: Map<string, number>;
   completions: Map<string, number>;
@@ -19,6 +21,14 @@ const memCache: TelemetryMemoryCache = {
   completions: new Map(),
   skips: new Map(),
 };
+
+function incrBounded(map: Map<string, number>, key: string): void {
+  if (!map.has(key) && map.size >= MAX_TELEMETRY_ENTRIES) {
+    const oldest = map.keys().next().value;
+    if (oldest !== undefined) map.delete(oldest);
+  }
+  map.set(key, (map.get(key) || 0) + 1);
+}
 
 /**
  * Record a user search click event (SearchClickEvent)
@@ -37,8 +47,8 @@ export async function recordSearchClick(
 
   try {
     // In-memory counter for fast access
-    memCache.clicks.set(clickKey, (memCache.clicks.get(clickKey) || 0) + 1);
-    memCache.clicks.set(songClickKey, (memCache.clicks.get(songClickKey) || 0) + 1);
+    incrBounded(memCache.clicks, clickKey);
+    incrBounded(memCache.clicks, songClickKey);
 
     // Redis increment
     const currentStr = await redisGet(clickKey).catch(() => "0");
@@ -88,10 +98,10 @@ export async function recordPlaybackTelemetry(params: {
       stats.plays += 1;
     } else if (eventType === "finished" || completionPercent >= 80) {
       stats.completions += 1;
-      memCache.completions.set(songId, (memCache.completions.get(songId) || 0) + 1);
+      incrBounded(memCache.completions, songId);
     } else if (eventType === "skip" || (durationSeconds < 15 && completionPercent < 20)) {
       stats.skips += 1;
-      memCache.skips.set(songId, (memCache.skips.get(songId) || 0) + 1);
+      incrBounded(memCache.skips, songId);
     } else if (eventType === "like") {
       stats.likes += 1;
     } else if (eventType === "replay") {

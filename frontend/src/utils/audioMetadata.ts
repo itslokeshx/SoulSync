@@ -280,7 +280,9 @@ export async function embedAudioMetadata(audioBuffer: Uint8Array, options: Audio
 
   if (options.albumArtUrl) {
     try {
-      const res = await fetch(options.albumArtUrl);
+      const res = await fetch(options.albumArtUrl, {
+        signal: AbortSignal.timeout(8000),
+      });
       if (res.ok) {
         imgBytes = new Uint8Array(await res.arrayBuffer());
         if (imgBytes.length >= 8 && imgBytes[0] === 0x89 && imgBytes[1] === 0x50 && imgBytes[2] === 0x4e && imgBytes[3] === 0x47) {

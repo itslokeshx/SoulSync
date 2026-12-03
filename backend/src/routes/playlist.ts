@@ -3,19 +3,22 @@ import { Playlist } from "../models/Playlist.js";
 import { authMiddleware, AuthRequest } from "../middleware/auth.js";
 import { softAuth, SoftAuthRequest } from "../middleware/softAuth.js";
 import { hydrateSongsWithCatalog } from "../services/jiosaavn.js";
+import { redisDel } from "../services/redis.js";
 
 const router = Router();
 
 // GET /api/playlists — All user playlists (without songs for speed)
 router.get("/", softAuth, async (req: SoftAuthRequest, res: Response): Promise<void> => {
   try {
+    res.setHeader("Cache-Control", "private, no-store");
     if (!req.userId) {
       res.json({ playlists: [] });
       return;
     }
     const playlists = await Playlist.find({ userId: req.userId })
       .select("-songs")
-      .sort({ updatedAt: -1 });
+      .sort({ updatedAt: -1 })
+      .lean();
     res.json({ playlists });
   } catch (err) {
     console.error("[Playlist] List error:", err);
@@ -44,6 +47,7 @@ router.post("/", authMiddleware, async (req: AuthRequest, res: Response): Promis
       tags: tags || [],
     });
 
+    redisDel(`dashboard:${req.userId}`).catch(() => {});
     res.status(201).json({ playlist });
   } catch (err) {
     console.error("[Playlist] Create error:", err);
@@ -110,6 +114,7 @@ router.delete(
         res.status(404).json({ error: "Playlist not found" });
         return;
       }
+      redisDel(`dashboard:${req.userId}`).catch(() => {});
       res.json({ success: true });
     } catch (err) {
       console.error("[Playlist] Delete error:", err);
@@ -148,6 +153,7 @@ router.post(
 
       playlist.songs.push(song);
       await playlist.save();
+      redisDel(`dashboard:${req.userId}`).catch(() => {});
       res.json({ playlist });
     } catch (err) {
       console.error("[Playlist] Add song error:", err);
@@ -175,6 +181,7 @@ router.delete(
         (s) => s.songId !== req.params.songId,
       );
       await playlist.save();
+      redisDel(`dashboard:${req.userId}`).catch(() => {});
       res.json({ playlist });
     } catch (err) {
       console.error("[Playlist] Remove song error:", err);

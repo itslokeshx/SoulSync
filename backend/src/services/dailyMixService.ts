@@ -8,6 +8,7 @@ import {
 } from "./recommendationEngine.js";
 import { searchSongs, normalizeSongsToCanonical } from "./jiosaavn.js";
 import { resolveLanguageFilter, filterByLanguages } from "./scoringUtils.js";
+import { cache } from "./cache.js";
 
 export interface DailyMixResult {
   dateStr: string;
@@ -55,37 +56,48 @@ export async function getDailyMix(
   forcedDateStr?: string
 ): Promise<DailyMixResult> {
   const targetDateStr = forcedDateStr || new Date().toISOString().split("T")[0];
+  const sfKey = `daily_mix:${userId || "guest"}:${targetDateStr}`;
 
-  if (!userId || userId === "guest" || !mongoose.Types.ObjectId.isValid(userId)) {
-    const coldSongs = await getColdStartBatch([], 25, ["english", "hindi"]);
-    const cleanColdSongs = coldSongs.filter(isOfficialRelease).slice(0, 18);
-    return {
-      dateStr: targetDateStr,
-      songs: cleanColdSongs,
-      isCached: false,
-    };
-  }
-
-  const userObjId = new mongoose.Types.ObjectId(userId);
-  const existingCache = await DailyMixCache.findOne({
-    userId: userObjId,
-    dateStr: targetDateStr,
-  });
-
-  if (existingCache && Array.isArray(existingCache.songs) && existingCache.songs.length > 0) {
-    const cleanCachedSongs = existingCache.songs.filter(isOfficialRelease);
-    if (cleanCachedSongs.length >= 10) {
-      return {
-        dateStr: targetDateStr,
-        songs: cleanCachedSongs,
-        isCached: true,
-      };
+  return cache.singleFlight(sfKey, async () => {
+    if (!userId || userId === "guest" || !mongoose.Types.ObjectId.isValid(userId)) {
+      return cache.getOrSet(
+        `daily_mix:guest:${targetDateStr}`,
+        1800,
+        async () => {
+          const coldSongs = await getColdStartBatch([], 25, ["english", "hindi"]);
+          const cleanColdSongs = coldSongs.filter(isOfficialRelease).slice(0, 18);
+          return {
+            dateStr: targetDateStr,
+            songs: cleanColdSongs,
+            isCached: false,
+          };
+        },
+        (v) => v.songs.length > 0,
+      );
     }
-  }
 
-  const userDoc = await User.findById(userObjId).lean();
-  const taste = await getTasteProfile(userId);
-  const { languages: allowedLangs } = resolveLanguageFilter(userDoc?.preferences, taste);
+    const userObjId = new mongoose.Types.ObjectId(userId);
+    const existingCache = await DailyMixCache.findOne({
+      userId: userObjId,
+      dateStr: targetDateStr,
+    }).lean();
+
+    if (existingCache && Array.isArray(existingCache.songs) && existingCache.songs.length > 0) {
+      const cleanCachedSongs = existingCache.songs.filter(isOfficialRelease);
+      if (cleanCachedSongs.length >= 10) {
+        return {
+          dateStr: targetDateStr,
+          songs: cleanCachedSongs,
+          isCached: true,
+        };
+      }
+    }
+
+    const [userDoc, taste] = await Promise.all([
+      User.findById(userObjId).select("preferences").lean(),
+      getTasteProfile(userId),
+    ]);
+    const { languages: allowedLangs } = resolveLanguageFilter(userDoc?.preferences, taste);
 
   let rawBatch = await getTasteProfileBatch(taste, [], 48, userDoc?.preferences, userId);
   let filteredBatch = filterByLanguages(rawBatch, allowedLangs);
@@ -160,9 +172,10 @@ export async function getDailyMix(
     { upsert: true, new: true }
   );
 
-  return {
-    dateStr: targetDateStr,
-    songs: strictlyValidatedSongs,
-    isCached: false,
-  };
+    return {
+      dateStr: targetDateStr,
+      songs: strictlyValidatedSongs,
+      isCached: false,
+    };
+  });
 }

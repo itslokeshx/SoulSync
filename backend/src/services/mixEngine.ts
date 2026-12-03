@@ -4,6 +4,7 @@ import { getTasteProfile, generateNewMusicMix, generateFavoritesMix, generateDis
 import { fetchSongsByIds, getSongsDetailsBatch, normalizeSongsToCanonical, searchSongs, type Song } from "./jiosaavn.js";
 import { ListeningHistory } from "../models/ListeningHistory.js";
 import { User } from "../models/User.js";
+import { cache } from "./cache.js";
 
 // Helper to get start of current week (Monday 00:00:00)
 export function getStartOfWeek(): Date {
@@ -38,36 +39,45 @@ export interface UserMixSetResponse {
 export async function getUserMixSet(userId: string): Promise<UserMixSetResponse> {
   const startOfWeek = getStartOfWeek();
   const isGuest = userId === "guest";
+  const cacheKey = isGuest ? "mixset:guest" : `mixset:${userId}`;
+  const ttlSec = isGuest ? 1800 : 600;
 
-  if (isGuest) {
-    return generateColdStartMixSet("guest", startOfWeek);
-  }
+  return cache.getOrSet(
+    cacheKey,
+    ttlSec,
+    async () => {
+      if (isGuest) {
+        return generateColdStartMixSet("guest", startOfWeek);
+      }
 
-  // 1. Check database for existing mix set of the current week
-  const existing = await UserMixSet.findOne({
-    userId: new mongoose.Types.ObjectId(userId),
-    weekOf: startOfWeek,
-  }).lean() as IUserMixSet | null;
+      // 1. Check database for existing mix set of the current week
+      const existing = (await UserMixSet.findOne({
+        userId: new mongoose.Types.ObjectId(userId),
+        weekOf: startOfWeek,
+      }).lean()) as IUserMixSet | null;
 
-  if (existing) {
-    // Check if mixes need regeneration (older than 7 days, which shouldn't happen with weekOf matching, but as a safety)
-    const sevenDaysMs = 7 * 24 * 60 * 60 * 1000;
-    const isStale = Date.now() - existing.generatedAt.getTime() > sevenDaysMs;
+      if (existing) {
+        // Check if mixes need regeneration (older than 7 days)
+        const sevenDaysMs = 7 * 24 * 60 * 60 * 1000;
+        const isStale = Date.now() - existing.generatedAt.getTime() > sevenDaysMs;
 
-    if (isStale) {
-      // Regenerate in the background to avoid blocking user response
-      triggerBackgroundRegeneration(userId, startOfWeek).catch((err) => {
-        console.error(`[MixEngine] Background regeneration failed for ${userId}:`, err);
-      });
-    }
+        if (isStale) {
+          // Regenerate in the background to avoid blocking user response
+          triggerBackgroundRegeneration(userId, startOfWeek).catch((err) => {
+            console.error(`[MixEngine] Background regeneration failed for ${userId}:`, err);
+          });
+        }
 
-    // Return the cached mixes immediately
-    return hydrateMixSet(userId, existing);
-  }
+        // Return the hydrated mixes
+        return hydrateMixSet(userId, existing);
+      }
 
-  // 2. Generate new mix set since none exists for this week
-  const newMixSet = await buildAndSaveMixSet(userId, startOfWeek);
-  return hydrateMixSet(userId, newMixSet);
+      // 2. Generate new mix set since none exists for this week
+      const newMixSet = await buildAndSaveMixSet(userId, startOfWeek);
+      return hydrateMixSet(userId, newMixSet);
+    },
+    (val) => Array.isArray(val?.mixes) && val.mixes.length > 0,
+  );
 }
 
 // Hydrates string songIds from MongoDB into full Song details from JioSaavn

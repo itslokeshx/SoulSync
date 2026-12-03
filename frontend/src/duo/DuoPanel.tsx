@@ -9,6 +9,7 @@ import {
   LogOut,
   MessageCircle,
 } from "lucide-react";
+import { useShallow } from "zustand/react/shallow";
 import { useDuoStore } from "./duoStore";
 
 interface DuoPanelProps {
@@ -27,7 +28,19 @@ export function DuoPanel({ onSendMessage, onEndSession }: DuoPanelProps) {
     role,
     songHistory,
     messages,
-  } = useDuoStore();
+  } = useDuoStore(
+    useShallow((s) => ({
+      panelOpen: s.panelOpen,
+      setPanelOpen: s.setPanelOpen,
+      roomCode: s.roomCode,
+      myName: s.myName,
+      partnerName: s.partnerName,
+      partnerConnected: s.partnerConnected,
+      role: s.role,
+      songHistory: s.songHistory,
+      messages: s.messages,
+    })),
+  );
   const [msgText, setMsgText] = useState("");
   const [copied, setCopied] = useState(false);
   const [activeTab, setActiveTab] = useState<"chat" | "history">("chat");

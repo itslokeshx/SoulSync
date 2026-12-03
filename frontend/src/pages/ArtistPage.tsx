@@ -238,7 +238,7 @@ export const ArtistPage = () => {
     }
   };
 
-  const loadArtistData = useCallback(async () => {
+  const loadArtistData = useCallback(async (signal?: AbortSignal) => {
     if (!artistId) return;
     setLoading(true);
     setArtist(null);
@@ -250,9 +250,10 @@ export const ArtistPage = () => {
 
     try {
       const [artistData, songList] = await Promise.all([
-        fetchArtist(artistId).catch(() => null),
-        fetchArtistSongs(artistId, 0).catch(() => []),
+        fetchArtist(artistId, signal).catch(() => null),
+        fetchArtistSongs(artistId, 0, signal).catch(() => []),
       ]);
+      if (signal?.aborted) return;
 
       const mainArtist: any = artistData || {};
 
@@ -316,8 +317,9 @@ export const ArtistPage = () => {
 
       try {
         const searchResults = await Promise.allSettled(
-          filteredNames.map((name) => searchArtists(name).catch(() => []))
+          filteredNames.map((name) => searchArtists(name, 10, signal).catch(() => []))
         );
+        if (signal?.aborted) return;
 
         const ecoArtists: any[] = [];
         const seenArtistIds = new Set<string>();
@@ -335,21 +337,23 @@ export const ArtistPage = () => {
 
         setSimilarArtists(ecoArtists.slice(0, 10));
       } catch {
-        setSimilarArtists([]);
+        if (!signal?.aborted) setSimilarArtists([]);
       }
 
       // Extract color from artist image
       const imgUrl = bestImg(mainArtist?.image);
       if (imgUrl) {
-        extractColor(imgUrl).then((c) => c && setBgColor(c));
+        extractColor(imgUrl).then((c) => !signal?.aborted && c && setBgColor(c));
       }
     } finally {
-      setLoading(false);
+      if (!signal?.aborted) setLoading(false);
     }
   }, [artistId]);
 
   useEffect(() => {
-    loadArtistData();
+    const controller = new AbortController();
+    loadArtistData(controller.signal);
+    return () => controller.abort();
   }, [loadArtistData]);
 
   if (loading) {

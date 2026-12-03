@@ -4,6 +4,7 @@ import {
   Search, Shuffle, Play, Trash2, MoreHorizontal,
   Music, Download, ArrowDownAZ, Clock, User, HardDrive, ListMusic, GripVertical, Upload
 } from 'lucide-react'
+import { useShallow } from 'zustand/react/shallow'
 import { useOfflineStore, OfflineSongMeta } from '../store/offlineStore'
 import { useApp } from '../context/AppContext'
 import { useNetwork } from '../providers/NetworkProvider'
@@ -18,10 +19,16 @@ type FilterKey = 'playlists' | 'songs'
 
 export default function DownloadsPage() {
   const { isOnline } = useNetwork()
-  const { downloads, deleteDownload, updateDownloadsOrder } = useOfflineStore()
-  const { active: activeDownloads } = useDownloadStore()
+  const { downloads, deleteDownload, updateDownloadsOrder } = useOfflineStore(
+    useShallow((s) => ({
+      downloads: s.downloads,
+      deleteDownload: s.deleteDownload,
+      updateDownloadsOrder: s.updateDownloadsOrder,
+    })),
+  )
+  const activeDownloads = useDownloadStore((s) => s.active)
   const { playSong, currentSong, isPlaying } = useApp()
-  const { showContextMenu } = useUIStore()
+  const showContextMenu = useUIStore((s) => s.showContextMenu)
   const [filter, setFilter] = useState<FilterKey>('songs')
   const [search, setSearch] = useState('')
   const [reorderMode, setReorderMode] = useState(false)

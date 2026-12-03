@@ -12,6 +12,7 @@ router.get(
   authMiddleware,
   async (req: AuthRequest, res: Response): Promise<void> => {
     try {
+      res.setHeader("Cache-Control", "private, no-store");
       if (!req.userId) {
         res.status(401).json({ error: "Unauthorized" });
         return;
@@ -31,6 +32,7 @@ router.get(
   rateLimiter(200, 60000),
   async (_req: any, res: Response): Promise<void> => {
     try {
+      res.setHeader("Cache-Control", "public, max-age=300");
       const mixSet = await getUserMixSet("guest");
       res.json(mixSet);
     } catch (err) {

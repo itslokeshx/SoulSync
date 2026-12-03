@@ -1,7 +1,6 @@
 import { Suspense, lazy, useEffect } from "react";
 import { Routes, Route, Navigate, useNavigate } from "react-router-dom";
 import { Capacitor } from "@capacitor/core";
-import { useAuth } from "./auth/AuthContext";
 import { ProtectedRoute, OnboardingGate } from "./auth/ProtectedRoute";
 import { useNetwork } from "./providers/NetworkProvider";
 import { getOfflineSongs } from "./utils/offlineDB";
@@ -97,7 +96,6 @@ export default function App() {
 
 function AppRouter() {
   const { isOnline } = useNetwork();
-  const { user } = useAuth();
   const navigate = useNavigate();
 
   useEffect(() => {

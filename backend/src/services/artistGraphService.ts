@@ -51,6 +51,7 @@ export async function getRelatedArtists(artistName: string, limit: number = 6): 
   // 1. Query DB graph
   try {
     const DBRelations = await ArtistRelation.find({ artistNameA: cleanName })
+      .select("artistNameB")
       .sort({ similarityScore: -1 })
       .limit(limit)
       .lean();

@@ -23,6 +23,7 @@ import {
   markUserQueryEnd,
 } from "../services/jiosaavn.js";
 import { redisGet, redisSet } from "../services/redis.js";
+import { cache } from "../services/cache.js";
 import {
   rankSongs,
   dedupSongs,
@@ -66,58 +67,59 @@ router.get("/", softAuth, async (req: SoftAuthRequest, res: Response): Promise<v
 
   markUserQueryStart();
   try {
-    const { queries, knownArtist } = buildSearchQueries(q);
-    const [primaryQuery, ...fallbackQueries] = queries;
-    // Phase 0: Inject pinned songs for known queries ───────────────
-    // These are real JioSaavn IDs that wrapper search never surfaces
-    // (e.g. Ed Sheeran's "Shape of You" is buried by covers).
-    // Fetched directly by ID — always in the pool before ranking.
-    const pinnedIds = getKnownSongIds(q);
-    const pinnedSongs = pinnedIds.length
-      ? await fetchSongsByIds(pinnedIds)
-      : [];
-    // Phase 1: all in parallel ─────────────────────────────────────
-    // hybridRes     → direct jiosaavn.com (popularity-ranked)
-    // fallbackRes   → wrapper /search/songs (covers, regional)
-    // allRes        → wrapper /search (artists + albums + top query songs)
-    // artistRes     → wrapper /search/artists (accurate artist IDs)
-    // directAlbumRes→ wrapper /search/albums (50+ discography albums)
-    const [hybridRes, fallbackRes, allRes, artistRes, directAlbumRes] =
-      await Promise.allSettled([
-        searchSongsHybrid(primaryQuery, 50, knownArtist),
-        Promise.allSettled(
-          fallbackQueries.slice(0, 2).map((fq) => searchSongs(fq, 30)),
-        ),
-        searchAll(q),
-        searchArtists(q, 8),
-        searchAlbums(q, 50),
-      ]);
+    const result = await cache.singleFlight(cacheKey, async () => {
+      const { queries, knownArtist } = buildSearchQueries(q);
+      const [primaryQuery, ...fallbackQueries] = queries;
+      // Phase 0: Inject pinned songs for known queries ───────────────
+      // These are real JioSaavn IDs that wrapper search never surfaces
+      // (e.g. Ed Sheeran's "Shape of You" is buried by covers).
+      // Fetched directly by ID — always in the pool before ranking.
+      const pinnedIds = getKnownSongIds(q);
+      const pinnedSongs = pinnedIds.length
+        ? await fetchSongsByIds(pinnedIds)
+        : [];
+      // Phase 1: all in parallel ─────────────────────────────────────
+      // hybridRes     → direct jiosaavn.com (popularity-ranked)
+      // fallbackRes   → wrapper /search/songs (covers, regional)
+      // allRes        → wrapper /search (artists + albums + top query songs)
+      // artistRes     → wrapper /search/artists (accurate artist IDs)
+      // directAlbumRes→ wrapper /search/albums (50+ discography albums)
+      const [hybridRes, fallbackRes, allRes, artistRes, directAlbumRes] =
+        await Promise.allSettled([
+          searchSongsHybrid(primaryQuery, 50, knownArtist),
+          Promise.allSettled(
+            fallbackQueries.slice(0, 2).map((fq) => searchSongs(fq, 30)),
+          ),
+          searchAll(q),
+          searchArtists(q, 8),
+          searchAlbums(q, 50),
+        ]);
 
-    const rawSongs: any[] = [];
-    const seenIds = new Set<string>();
-    const addSongs = (songs: any[]) => {
-      for (const s of songs) {
-        const id = String(s.id || s.songId || "").trim();
-        if (id && !seenIds.has(id)) {
-          seenIds.add(id);
-          rawSongs.push(s);
+      const rawSongs: any[] = [];
+      const seenIds = new Set<string>();
+      const addSongs = (songs: any[]) => {
+        for (const s of songs) {
+          const id = String(s.id || s.songId || "").trim();
+          if (id && !seenIds.has(id)) {
+            seenIds.add(id);
+            rawSongs.push(s);
+          }
+        }
+      };
+
+      // Always add pinned songs first so they're guaranteed in the pool
+      addSongs(pinnedSongs);
+
+      if (hybridRes.status === "fulfilled") addSongs(hybridRes.value);
+      if (fallbackRes.status === "fulfilled") {
+        for (const r of fallbackRes.value) {
+          if (r.status === "fulfilled") addSongs(r.value);
         }
       }
-    };
+      if (allRes.status === "fulfilled") addSongs(allRes.value.songs);
 
-    // Always add pinned songs first so they're guaranteed in the pool
-    addSongs(pinnedSongs);
-
-    if (hybridRes.status === "fulfilled") addSongs(hybridRes.value);
-    if (fallbackRes.status === "fulfilled") {
-      for (const r of fallbackRes.value) {
-        if (r.status === "fulfilled") addSongs(r.value);
-      }
-    }
-    if (allRes.status === "fulfilled") addSongs(allRes.value.songs);
-
-    // Merge albums from searchAll + searchAlbums
-    const albumMap = new Map<string, any>();
+      // Merge albums from searchAll + searchAlbums
+      const albumMap = new Map<string, any>();
     const allResAlbums = allRes.status === "fulfilled" ? allRes.value.albums : [];
     const directAlbums = directAlbumRes.status === "fulfilled" ? directAlbumRes.value : [];
 
@@ -322,6 +324,11 @@ router.get("/", softAuth, async (req: SoftAuthRequest, res: Response): Promise<v
       const ttl = wordCount <= 2 ? 3600 : wordCount >= 5 ? 180 : 600;
       await redisSet(cacheKey, JSON.stringify(result), ttl).catch(() => {});
     }
+    return result;
+    });
+    const songs = (result.songs || []).slice(0, limit);
+    if (!userId) res.setHeader("Cache-Control", "public, max-age=180");
+    else res.setHeader("Cache-Control", "private, max-age=60");
     res.json({ ...result, songs, total: songs.length });
   } catch (err) {
     console.error("[Search] Query error:", err);
@@ -411,6 +418,7 @@ function generateRelatedSearches(
 
 router.get("/suggestions", async (req: any, res: Response): Promise<void> => {
   try {
+    res.setHeader("Cache-Control", "public, max-age=120");
     const q = ((req.query.q as string) || "").trim();
     if (!q || q.length < 2) {
       const top = await getTopSearches();
@@ -425,61 +433,54 @@ router.get("/suggestions", async (req: any, res: Response): Promise<void> => {
     }
 
     const cacheKey = `suggest:v2:${q.toLowerCase()}`;
-    try {
-      const hit = await redisGet(cacheKey);
-      if (hit) {
-        res.json(JSON.parse(hit));
-        return;
-      }
-    } catch {
-      /* miss */
-    }
+    const payload = await cache.getOrSet(
+      cacheKey,
+      30,
+      async () => {
+        const [songsRes, artistsRes] = await Promise.allSettled([
+          searchSongs(q, 5),
+          searchArtists(q, 3),
+        ]);
 
-    // Parallel: songs + artists for rich suggestions
-    const [songsRes, artistsRes] = await Promise.allSettled([
-      searchSongs(q, 5),
-      searchArtists(q, 3),
-    ]);
+        const suggestions: any[] = [];
 
-    const suggestions: any[] = [];
+        if (artistsRes.status === "fulfilled") {
+          for (const a of (artistsRes.value as any[]).slice(0, 3)) {
+            suggestions.push({
+              type: "artist",
+              text: a.name || a.title || "",
+              subtext: "Artist",
+              id: a.id || "",
+              image: Array.isArray(a.image)
+                ? a.image.find((i: any) => i.quality === "500x500")?.url ||
+                  a.image[0]?.url
+                : a.image || "",
+              query: a.name || a.title || "",
+            });
+          }
+        }
 
-    // Artist entries first (highest intent match)
-    if (artistsRes.status === "fulfilled") {
-      for (const a of (artistsRes.value as any[]).slice(0, 3)) {
-        suggestions.push({
-          type: "artist",
-          text: a.name || a.title || "",
-          subtext: "Artist",
-          id: a.id || "",
-          image: Array.isArray(a.image)
-            ? a.image.find((i: any) => i.quality === "500x500")?.url ||
-              a.image[0]?.url
-            : a.image || "",
-          query: a.name || a.title || "",
-        });
-      }
-    }
+        if (songsRes.status === "fulfilled") {
+          const normalized = normalizeSongsToCanonical(songsRes.value as any[]);
+          for (const s of normalized.slice(0, 4)) {
+            suggestions.push({
+              type: "song",
+              text: s.name || "",
+              subtext: s.primaryArtists || "",
+              id: s.id || "",
+              image: Array.isArray(s.image)
+                ? s.image.find((i: any) => i.quality === "500x500")?.url ||
+                  s.image[0]?.url
+                : s.image || "",
+              query: s.name || "",
+            });
+          }
+        }
 
-    // Song entries
-    if (songsRes.status === "fulfilled") {
-      const normalized = normalizeSongsToCanonical(songsRes.value as any[]);
-      for (const s of normalized.slice(0, 4)) {
-        suggestions.push({
-          type: "song",
-          text: s.name || "",
-          subtext: s.primaryArtists || "",
-          id: s.id || "",
-          image: Array.isArray(s.image)
-            ? s.image.find((i: any) => i.quality === "500x500")?.url ||
-              s.image[0]?.url
-            : s.image || "",
-          query: s.name || "",
-        });
-      }
-    }
-
-    const payload = { suggestions: suggestions.slice(0, 7) };
-    await redisSet(cacheKey, JSON.stringify(payload), 30).catch(() => {});
+        return { suggestions: suggestions.slice(0, 7) };
+      },
+      (v) => Array.isArray(v?.suggestions) && v.suggestions.length > 0,
+    );
     res.json(payload);
   } catch {
     res.status(500).json({ error: "Failed to get suggestions" });
@@ -490,6 +491,7 @@ router.get("/stream-url", async (req: any, res: Response) => {
   const id = String(req.query.id || "").trim();
   if (!id) return res.status(400).json({ error: "ID required" });
   try {
+    res.setHeader("Cache-Control", "public, max-age=300");
     const song = await fetchSongById(id);
     if (!song) return res.status(404).json({ error: "Song not found" });
     const downloadUrl =
@@ -515,6 +517,7 @@ router.get("/song", async (req: any, res: Response) => {
   const { id } = req.query;
   if (!id) return res.status(400).json({ error: "ID required" });
   try {
+    res.setHeader("Cache-Control", "public, max-age=300");
     res.json(await fetchSongById(id as string));
   } catch {
     res.status(500).json({ error: "Failed to fetch song" });
@@ -526,6 +529,7 @@ router.get("/artist/songs", async (req: any, res: Response) => {
   const { id, page } = req.query;
   if (!id) return res.status(400).json({ error: "ID required" });
   try {
+    res.setHeader("Cache-Control", "public, max-age=300");
     const startPage = parseInt(page as string) || 0;
     // Fetch 6 pages in parallel → ~60 songs (10 per page from wrapper API)
     res.json(await fetchArtistSongs(id as string, startPage, 6));
@@ -536,6 +540,7 @@ router.get("/artist/songs", async (req: any, res: Response) => {
 
 router.get("/artist/:id", async (req: any, res: Response) => {
   try {
+    res.setHeader("Cache-Control", "public, max-age=300");
     const startPage = Number(req.query.page ?? 0);
     // Fetch 6 pages in parallel → ~60 songs
     const songs = await fetchArtistSongs(req.params.id, startPage, 6);
@@ -550,6 +555,7 @@ router.get("/artist", async (req: any, res: Response) => {
   const { id } = req.query;
   if (!id) return res.status(400).json({ error: "ID required" });
   try {
+    res.setHeader("Cache-Control", "public, max-age=300");
     res.json(await getArtistDetails(id as string));
   } catch {
     res.status(500).json({ error: "Failed to fetch artist" });
@@ -561,6 +567,7 @@ router.get("/album/songs", async (req: any, res: Response) => {
   const { id } = req.query;
   if (!id) return res.status(400).json({ error: "ID required" });
   try {
+    res.setHeader("Cache-Control", "public, max-age=300");
     res.json(await fetchAlbumSongs(id as string));
   } catch {
     res.status(500).json({ error: "Failed to fetch album songs" });
@@ -569,6 +576,7 @@ router.get("/album/songs", async (req: any, res: Response) => {
 
 router.get("/album/:id", async (req: any, res: Response) => {
   try {
+    res.setHeader("Cache-Control", "public, max-age=300");
     const songs = await fetchAlbumSongs(req.params.id);
     res.json({ songs, albumId: req.params.id });
   } catch (err: any) {
@@ -581,6 +589,7 @@ router.get("/album", async (req: any, res: Response) => {
   const { id } = req.query;
   if (!id) return res.status(400).json({ error: "ID required" });
   try {
+    res.setHeader("Cache-Control", "public, max-age=300");
     res.json(await getAlbumDetails(id as string));
   } catch {
     res.status(500).json({ error: "Failed to fetch album" });

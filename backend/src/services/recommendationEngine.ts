@@ -23,6 +23,7 @@ import {
   type Song,
 } from "./jiosaavn.js";
 import { redisGet, redisSet, redisDel } from "./redis.js";
+import { cache } from "./cache.js";
 import {
   BLACKLISTED_LABELS,
   ORIGINAL_MARKERS,
@@ -103,6 +104,7 @@ export async function buildTasteProfile(
   const now = Date.now();
 
   const history = await ListeningHistory.find({ userId: userObjId })
+    .select("artist playedAt language songId")
     .sort({ playedAt: -1 })
     .limit(500)
     .lean();
@@ -254,6 +256,7 @@ export async function recordCooccurrence(
       userId: new mongoose.Types.ObjectId(userId),
       songId: { $ne: currentEntry.songId },
     })
+      .select("songId")
       .sort({ playedAt: -1 })
       .lean();
 
@@ -267,8 +270,15 @@ export async function recordCooccurrence(
     await SongCooccurrence.findOneAndUpdate(
       { songIdA: songA, songIdB: songB },
       {
-        $inc: { cooccurCount: 1, rawScore: 1, decayedScore: 1 },
-        $set: { lastPlayedAt: new Date() },
+        $inc: { count: 1, decayedScore: 1 },
+        $set: {
+          lastSeenAt: new Date(),
+          songBName: currentEntry.title || "",
+          songBArtist: currentEntry.artist || "",
+          songBArtistId: currentEntry.artistId || "",
+          songBImage: currentEntry.albumArt || "",
+          songBLanguage: currentEntry.language || "",
+        },
       },
       { upsert: true },
     );
@@ -308,16 +318,19 @@ export async function getCandidates(
   if (mode === "next" && currentSongId) {
     try {
       const cooccurrences = await SongCooccurrence.find({ songIdA: currentSongId })
+        .select("songIdB")
         .sort({ decayedScore: -1 })
         .limit(20)
         .lean();
 
-      for (const co of cooccurrences) {
-        if (seenIds.has(co.songIdB)) continue;
-        try {
-          const song = await fetchSongById(co.songIdB);
-          if (song) addCandidate(song, "Frequently played together");
-        } catch {}
+      const coIds = cooccurrences
+        .map((c) => c.songIdB)
+        .filter((id) => id && !seenIds.has(id));
+      if (coIds.length > 0) {
+        const coSongs = await fetchSongsByIds(coIds);
+        for (const song of coSongs) {
+          addCandidate(song, "Frequently played together");
+        }
       }
     } catch {}
 
@@ -643,14 +656,18 @@ export async function generateSeedAnchoredBatch(
 
   try {
     const cooccurrences = await SongCooccurrence.find({ songIdA: seedId })
+      .select("songIdB")
       .sort({ decayedScore: -1 })
       .limit(20)
       .lean();
-    for (const co of cooccurrences) {
-      try {
-        const song = await fetchSongById(co.songIdB);
-        if (song) addCandidate(song);
-      } catch {}
+    const coIds = cooccurrences
+      .map((c) => c.songIdB)
+      .filter((id) => id && !excludeSet.has(id));
+    if (coIds.length > 0) {
+      const coSongs = await fetchSongsByIds(coIds);
+      for (const song of coSongs) {
+        addCandidate(song);
+      }
     }
   } catch {}
 

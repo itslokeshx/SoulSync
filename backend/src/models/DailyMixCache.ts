@@ -18,5 +18,6 @@ const DailyMixCacheSchema = new Schema<IDailyMixCache>(
 );
 
 DailyMixCacheSchema.index({ userId: 1, dateStr: 1 }, { unique: true });
+DailyMixCacheSchema.index({ updatedAt: 1 }, { expireAfterSeconds: 7 * 24 * 60 * 60 });
 
 export const DailyMixCache = mongoose.model<IDailyMixCache>("DailyMixCache", DailyMixCacheSchema);

@@ -38,6 +38,7 @@ export async function getNegativeAffinityProfile(userId: string): Promise<Negati
       userId: userObjId,
       eventType: "skip",
     })
+      .select("contextLanguage artistName")
       .sort({ timestamp: -1 })
       .limit(200)
       .lean();

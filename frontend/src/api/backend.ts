@@ -211,8 +211,11 @@ export async function loginWithGoogle(
 }
 
 export async function logout(): Promise<void> {
-  await api.post("/api/auth/logout");
-  await clearNativeToken();
+  try {
+    await api.post("/api/auth/logout");
+  } finally {
+    await clearNativeToken();
+  }
 }
 
 export async function loginWithCredentials(data: {
@@ -644,9 +647,12 @@ export async function adminLogin(password: string): Promise<{ success: boolean; 
 }
 
 export async function adminLogout(): Promise<{ success: boolean }> {
-  const { data } = await api.post("/api/admin/logout");
-  setAdminToken(null);
-  return data;
+  try {
+    const { data } = await api.post("/api/admin/logout");
+    return data;
+  } finally {
+    setAdminToken(null);
+  }
 }
 
 export async function getFeedback(status?: string, category?: string, search?: string, sort?: string): Promise<{ feedback: any[] }> {
@@ -780,18 +786,29 @@ export async function getDailyMix(date?: string): Promise<{ success: boolean; da
   return data;
 }
 
-export async function getLosslessStream(title: string, artist: string): Promise<{ success: boolean; streamUrl: string | null; quality: string | null }> {
-  const { data } = await api.get("/api/lossless/stream", { params: { title, artist } });
+export async function getLosslessStream(
+  title: string,
+  artist: string,
+  signal?: AbortSignal,
+): Promise<{ success: boolean; streamUrl: string | null; quality: string | null }> {
+  const { data } = await api.get("/api/lossless/stream", {
+    params: { title, artist },
+    signal,
+  });
   return data;
 }
 
-export async function resolveStreamUrl(songId: string): Promise<{
+export async function resolveStreamUrl(
+  songId: string,
+  signal?: AbortSignal,
+): Promise<{
   streamUrl: string | null;
   downloadUrl?: { quality: string; url: string }[];
   song?: any;
 }> {
   const { data } = await api.get("/api/search/stream-url", {
     params: { id: songId },
+    signal,
     timeout: 12000,
   });
   return data;

@@ -46,6 +46,9 @@ export async function connectMongoDB(attempt = 0): Promise<void> {
   try {
     await mongoose.connect(uri, {
       dbName: "soulsync",
+      maxPoolSize: 25,
+      minPoolSize: 2,
+      maxIdleTimeMS: 60000,
       serverSelectionTimeoutMS: 5000,
       connectTimeoutMS: 5000,
       socketTimeoutMS: 20000,

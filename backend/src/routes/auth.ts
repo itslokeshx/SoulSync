@@ -91,16 +91,16 @@ router.post(
             .toLowerCase()
             .replace(/[^a-z0-9]/g, "")
             .slice(0, 20) || "user";
-        const taken = await User.findOne({ username: base });
+        const taken = await User.findOne({ username: base }).select("_id").lean();
         username = taken
           ? `${base}${Math.floor(1000 + Math.random() * 9000)}`
           : base;
       }
 
       const [emailExists, usernameExists] = await Promise.all([
-        User.findOne({ email: email.toLowerCase() }),
+        User.findOne({ email: email.toLowerCase() }).select("_id").lean(),
         parsed.data.username
-          ? User.findOne({ username })
+          ? User.findOne({ username }).select("_id").lean()
           : Promise.resolve(null),
       ]);
 
@@ -227,7 +227,7 @@ router.get(
         res.json({ available: false, reason: "Invalid characters" });
         return;
       }
-      const exists = await User.findOne({ username: u });
+      const exists = await User.findOne({ username: u }).select("_id").lean();
       res.json({ available: !exists });
     } catch {
       res.json({ available: false });
@@ -382,6 +382,18 @@ router.post(
   },
 );
 
+function withOAuthTimeout<T>(promise: Promise<T>, label: string, ms = 10_000): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  return Promise.race([
+    promise,
+    new Promise<never>((_resolve, reject) => {
+      timer = setTimeout(() => reject(new Error(`${label} timed out`)), ms);
+    }),
+  ]).finally(() => {
+    if (timer) clearTimeout(timer);
+  });
+}
+
 // ── POST /api/auth/google — Web OAuth (Google ID token) ─────────────────────
 router.post(
   "/google",
@@ -406,27 +418,31 @@ router.post(
         return;
       }
       const verifyClient = new OAuth2Client(gclientId);
-      const ticket = await verifyClient
-        .verifyIdToken({
+      const ticket = await withOAuthTimeout(
+        verifyClient.verifyIdToken({
           idToken,
           audience: gclientId,
-        })
-        .catch(async (err: any) => {
-          if (
-            err.message?.includes("Token used too") ||
-            err.message?.includes("expired")
-          ) {
-            console.warn(
-              "[Auth] Clock skew detected, retrying Google verify:",
-              err.message,
-            );
-            return verifyClient.verifyIdToken({
+        }),
+        "Google token verification",
+      ).catch(async (err: any) => {
+        if (
+          err.message?.includes("Token used too") ||
+          err.message?.includes("expired")
+        ) {
+          console.warn(
+            "[Auth] Clock skew detected, retrying Google verify:",
+            err.message,
+          );
+          return withOAuthTimeout(
+            verifyClient.verifyIdToken({
               idToken,
               audience: gclientId,
-            });
-          }
-          throw err;
-        });
+            }),
+            "Google token verification retry",
+          );
+        }
+        throw err;
+      });
 
       const payload = ticket.getPayload();
       if (!payload) {
@@ -533,10 +549,13 @@ router.get(
       const redirectUri =
         process.env.GOOGLE_REDIRECT_URI ||
         `${process.env.BACKEND_URL || "http://localhost:4000"}/api/auth/google/callback`;
-      const { tokens } = await googleClient.getToken({
-        code,
-        redirect_uri: redirectUri,
-      });
+      const { tokens } = await withOAuthTimeout(
+        googleClient.getToken({
+          code,
+          redirect_uri: redirectUri,
+        }),
+        "Google OAuth code exchange",
+      );
       const idToken = tokens.id_token;
       if (!idToken) {
         res.status(400).send("Failed to get ID token from Google");
@@ -544,10 +563,13 @@ router.get(
       }
 
       // Verify the ID token
-      const ticket = await googleClient.verifyIdToken({
-        idToken,
-        audience: process.env.GOOGLE_CLIENT_ID,
-      });
+      const ticket = await withOAuthTimeout(
+        googleClient.verifyIdToken({
+          idToken,
+          audience: process.env.GOOGLE_CLIENT_ID,
+        }),
+        "Google callback token verification",
+      );
       const payload = ticket.getPayload();
       if (!payload) {
         res.status(401).send("Invalid Google token");
@@ -611,11 +633,12 @@ router.get(
   softAuth,
   async (req: SoftAuthRequest, res: Response): Promise<void> => {
     try {
+      res.setHeader("Cache-Control", "private, no-store");
       if (!req.userId) {
         res.json({ user: null });
         return;
       }
-      const user = await User.findById(req.userId).select("-likedSongs");
+      const user = await User.findById(req.userId).select("-likedSongs").lean();
       if (!user) {
         res.status(404).json({ error: "User not found" });
         return;

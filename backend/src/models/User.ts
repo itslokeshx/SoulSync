@@ -73,7 +73,7 @@ export interface IUser extends Document {
 
 const UserSchema = new Schema<IUser>(
   {
-    googleId: { type: String, sparse: true, index: true },
+    googleId: { type: String, unique: true, sparse: true },
     email: {
       type: String,
       required: true,
@@ -98,7 +98,7 @@ const UserSchema = new Schema<IUser>(
     },
     isEmailVerified: { type: Boolean, default: false },
     emailVerificationToken: { type: String, select: false },
-    passwordResetToken: { type: String, select: false },
+    passwordResetToken: { type: String, select: false, sparse: true, index: true },
     passwordResetExpiry: { type: Date, select: false },
     name: { type: String, required: true },
     photoURL: String,

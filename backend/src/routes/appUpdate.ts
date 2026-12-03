@@ -60,6 +60,7 @@ function resolveLatestVersion(): string {
     }
   }
 
+  cachedFileVersion = "";
   return "";
 }
 

@@ -37,7 +37,7 @@ export default function PlaylistPage() {
   const navigate = useNavigate();
   const { user } = useAuth();
   const { playSong, currentSong, isPlaying, likedSongs, handleLike } = useApp();
-  const { openAuthGate } = useUIStore();
+  const openAuthGate = useUIStore((s) => s.openAuthGate);
 
   const [playlist, setPlaylist] = useState<Playlist | null>(null);
   const [localSongs, setLocalSongs] = useState<PlaylistSong[]>([]);

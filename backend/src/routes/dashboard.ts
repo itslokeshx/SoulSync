@@ -13,6 +13,7 @@ router.get(
   authMiddleware,
   async (req: AuthRequest, res: Response): Promise<void> => {
     try {
+      res.setHeader("Cache-Control", "private, no-store");
       const dashboard = await buildDashboard(req.userId!, "there");
       res.json(dashboard);
     } catch (err) {
@@ -28,6 +29,7 @@ router.get(
   rateLimiter(200, 60000),
   async (_req: any, res: Response): Promise<void> => {
     try {
+      res.setHeader("Cache-Control", "public, max-age=300");
       const dashboard = await buildDashboard("guest", "there");
       res.json(dashboard);
     } catch (err) {

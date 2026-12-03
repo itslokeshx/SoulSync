@@ -10,6 +10,7 @@
 
 import forge from "node-forge";
 import { redisGet, redisSet } from "./redis.js";
+import { cache } from "./cache.js";
 import {
   upsertCatalogSongs,
   findCatalogSongById,
@@ -850,36 +851,44 @@ export async function getPlaylistSongs(playlistId: string): Promise<Song[]> {
 
 // ── Album Details & Songs ──────────────────────────────────────
 export async function getAlbumDetails(albumId: string): Promise<any> {
-  if (!albumId) return null;
+  const cleanId = String(albumId || "").trim();
+  if (!cleanId) return null;
 
-  const direct = await fetchDirectCall(
-    "content.getAlbumDetails",
-    { albumid: albumId },
-    { v4: true },
+  return cache.getOrSet(
+    `jiosaavn:album:${cleanId}`,
+    1800,
+    async () => {
+      const direct = await fetchDirectCall(
+        "content.getAlbumDetails",
+        { albumid: cleanId },
+        { v4: true },
+      );
+      if (direct && (direct.id || direct.title || Array.isArray(direct.list))) {
+        const songs = normalizeSongsToCanonical(direct.list || direct.songs || []);
+        const primaryArtists = Array.isArray(direct.more_info?.artistMap?.primary_artists)
+          ? direct.more_info.artistMap.primary_artists
+              .map((a: any) => a.name)
+              .filter(Boolean)
+              .join(", ")
+          : direct.subtitle || "";
+
+        return {
+          id: String(direct.id || cleanId),
+          name: decodeHtmlEntities(direct.title || direct.name || ""),
+          image: upscaleImageUrl(direct.image),
+          year: String(direct.year || ""),
+          primaryArtists: decodeHtmlEntities(primaryArtists),
+          subtitle: decodeHtmlEntities(direct.subtitle || ""),
+          url: direct.perma_url || "",
+          songs,
+        };
+      }
+
+      const data = await fetchSafe(`/albums?id=${cleanId}`);
+      return data?.data || data || null;
+    },
+    (val) => Boolean(val && (val.id || val.name)),
   );
-  if (direct && (direct.id || direct.title || Array.isArray(direct.list))) {
-    const songs = normalizeSongsToCanonical(direct.list || direct.songs || []);
-    const primaryArtists = Array.isArray(direct.more_info?.artistMap?.primary_artists)
-      ? direct.more_info.artistMap.primary_artists
-          .map((a: any) => a.name)
-          .filter(Boolean)
-          .join(", ")
-      : direct.subtitle || "";
-
-    return {
-      id: String(direct.id || albumId),
-      name: decodeHtmlEntities(direct.title || direct.name || ""),
-      image: upscaleImageUrl(direct.image),
-      year: String(direct.year || ""),
-      primaryArtists: decodeHtmlEntities(primaryArtists),
-      subtitle: decodeHtmlEntities(direct.subtitle || ""),
-      url: direct.perma_url || "",
-      songs,
-    };
-  }
-
-  const data = await fetchSafe(`/albums?id=${albumId}`);
-  return data?.data || data || null;
 }
 
 export async function getAlbumSongs(albumId: string): Promise<Song[]> {
@@ -984,45 +993,47 @@ export async function getSongDetails(id: string): Promise<any> {
     /* cache miss */
   }
 
-  // 1. Direct JioSaavn song.getDetails
-  const direct = await fetchDirectCall(
-    "song.getDetails",
-    { pids: cleanId },
-    { v4: true },
-  );
-  const directSong = Array.isArray(direct?.songs) ? direct.songs[0] : null;
-  if (directSong) {
-    const canonical = normalizeSongsToCanonical([directSong])[0];
-    if (canonical) {
-      await redisSet(cacheKey, JSON.stringify(canonical), SONG_CACHE_TTL_SEC).catch(() => {});
-      return canonical;
+  return cache.singleFlight(cacheKey, async () => {
+    // 1. Direct JioSaavn song.getDetails
+    const direct = await fetchDirectCall(
+      "song.getDetails",
+      { pids: cleanId },
+      { v4: true },
+    );
+    const directSong = Array.isArray(direct?.songs) ? direct.songs[0] : null;
+    if (directSong) {
+      const canonical = normalizeSongsToCanonical([directSong])[0];
+      if (canonical) {
+        await redisSet(cacheKey, JSON.stringify(canonical), SONG_CACHE_TTL_SEC).catch(() => {});
+        return canonical;
+      }
     }
-  }
 
-  // 2. Wrapper fallback (if configured & circuit closed)
-  const wrapperData = await fetchSafe(`/songs/${encodeURIComponent(cleanId)}`);
-  const wrapperRaw = Array.isArray(wrapperData?.data)
-    ? wrapperData.data[0]
-    : wrapperData?.data || wrapperData;
-  if (wrapperRaw && (wrapperRaw.id || wrapperRaw.songId)) {
-    const canonical = normalizeSongsToCanonical([wrapperRaw])[0];
-    if (canonical) {
-      await redisSet(cacheKey, JSON.stringify(canonical), SONG_CACHE_TTL_SEC).catch(() => {});
-      return canonical;
+    // 2. Wrapper fallback (if configured & circuit closed)
+    const wrapperData = await fetchSafe(`/songs/${encodeURIComponent(cleanId)}`);
+    const wrapperRaw = Array.isArray(wrapperData?.data)
+      ? wrapperData.data[0]
+      : wrapperData?.data || wrapperData;
+    if (wrapperRaw && (wrapperRaw.id || wrapperRaw.songId)) {
+      const canonical = normalizeSongsToCanonical([wrapperRaw])[0];
+      if (canonical) {
+        await redisSet(cacheKey, JSON.stringify(canonical), SONG_CACHE_TTL_SEC).catch(() => {});
+        return canonical;
+      }
     }
-  }
 
-  // 3. MongoDB SongCatalog fallback (resilient against upstream outage/geo-block)
-  const catalogDoc = await findCatalogSongById(cleanId);
-  if (catalogDoc) {
-    const song = catalogDocToSong(catalogDoc);
-    if (song) {
-      await redisSet(cacheKey, JSON.stringify(song), 600).catch(() => {});
-      return song;
+    // 3. MongoDB SongCatalog fallback (resilient against upstream outage/geo-block)
+    const catalogDoc = await findCatalogSongById(cleanId);
+    if (catalogDoc) {
+      const song = catalogDocToSong(catalogDoc);
+      if (song) {
+        await redisSet(cacheKey, JSON.stringify(song), 600).catch(() => {});
+        return song;
+      }
     }
-  }
 
-  return null;
+    return null;
+  });
 }
 
 export async function fetchSongById(id: string): Promise<Song | null> {
@@ -1253,85 +1264,95 @@ export async function fetchArtistSongs(
 }
 
 export async function getArtistDetails(id: string): Promise<any> {
-  try {
-    const direct = await fetchDirectCall(
-      "artist.getArtistPageDetails",
-      {
-        artistId: id,
-        n_song: 20,
-        n_album: 30,
-        page: 0,
-        sort_order: "desc",
-        category: "popularity",
-      },
-      { v4: true },
-    );
+  const cleanId = String(id || "").trim();
+  if (!cleanId) return { id, name: id, image: [], type: "artist" };
 
-    if (direct && direct.name && direct.name !== "null") {
-      const normalizedAlbums = Array.isArray(direct.topAlbums)
-        ? direct.topAlbums.map((alb: any) => ({
-            id: String(alb.id || ""),
-            name: decodeHtmlEntities(alb.title || alb.name || ""),
-            image: upscaleImageUrl(alb.image),
-            year: String(alb.year || ""),
-            primaryArtists: decodeHtmlEntities(
-              alb.subtitle || direct.name || "Various Artists",
-            ),
-            url: alb.perma_url || alb.url || "",
-          }))
-        : [];
+  return cache.getOrSet(
+    `jiosaavn:artist:${cleanId}`,
+    1800,
+    async () => {
+      try {
+        const direct = await fetchDirectCall(
+          "artist.getArtistPageDetails",
+          {
+            artistId: cleanId,
+            n_song: 20,
+            n_album: 30,
+            page: 0,
+            sort_order: "desc",
+            category: "popularity",
+          },
+          { v4: true },
+        );
 
-      const normalizedSongs = normalizeSongsToCanonical(direct.topSongs || []);
+        if (direct && direct.name && direct.name !== "null") {
+          const normalizedAlbums = Array.isArray(direct.topAlbums)
+            ? direct.topAlbums.map((alb: any) => ({
+                id: String(alb.id || ""),
+                name: decodeHtmlEntities(alb.title || alb.name || ""),
+                image: upscaleImageUrl(alb.image),
+                year: String(alb.year || ""),
+                primaryArtists: decodeHtmlEntities(
+                  alb.subtitle || direct.name || "Various Artists",
+                ),
+                url: alb.perma_url || alb.url || "",
+              }))
+            : [];
 
-      return {
-        id: String(direct.artistId || id),
-        name: decodeHtmlEntities(direct.name),
-        image: upscaleImageUrl(direct.image),
-        follower_count: direct.follower_count || "0",
-        fan_count: direct.fan_count || "0",
-        bio: direct.bio || [],
-        dominantLanguage: direct.dominantLanguage || "",
-        type: "artist",
-        albums: normalizedAlbums,
-        top_albums: normalizedAlbums,
-        songs: normalizedSongs,
-        top_songs: normalizedSongs,
-        similarArtists: Array.isArray(direct.similarArtists)
-          ? direct.similarArtists.map((sa: any) => ({
-              id: String(sa.id || ""),
-              name: decodeHtmlEntities(sa.name || ""),
-              image: upscaleImageUrl(sa.image),
-            }))
-          : [],
-      };
-    }
-  } catch {
-    /* fall through */
-  }
+          const normalizedSongs = normalizeSongsToCanonical(direct.topSongs || []);
 
-  try {
-    const data = await fetchSafe(`/artists?id=${id}`);
-    const res = data?.data || data;
-    if (res && res.name && res.name !== "null") return res;
-  } catch {
-    /* fall through */
-  }
+          return {
+            id: String(direct.artistId || cleanId),
+            name: decodeHtmlEntities(direct.name),
+            image: upscaleImageUrl(direct.image),
+            follower_count: direct.follower_count || "0",
+            fan_count: direct.fan_count || "0",
+            bio: direct.bio || [],
+            dominantLanguage: direct.dominantLanguage || "",
+            type: "artist",
+            albums: normalizedAlbums,
+            top_albums: normalizedAlbums,
+            songs: normalizedSongs,
+            top_songs: normalizedSongs,
+            similarArtists: Array.isArray(direct.similarArtists)
+              ? direct.similarArtists.map((sa: any) => ({
+                  id: String(sa.id || ""),
+                  name: decodeHtmlEntities(sa.name || ""),
+                  image: upscaleImageUrl(sa.image),
+                }))
+              : [],
+          };
+        }
+      } catch {
+        /* fall through */
+      }
 
-  const known = KNOWN_ARTIST_MAP[id];
-  if (known) {
-    return {
-      id,
-      name: known.name,
-      image: [
-        { quality: "500x500", link: known.image },
-        { quality: "150x150", link: known.image },
-      ],
-      follower_count: "5000000",
-      type: "artist",
-    };
-  }
+      try {
+        const data = await fetchSafe(`/artists?id=${cleanId}`);
+        const res = data?.data || data;
+        if (res && res.name && res.name !== "null") return res;
+      } catch {
+        /* fall through */
+      }
 
-  return { id, name: id, image: [], type: "artist" };
+      const known = KNOWN_ARTIST_MAP[cleanId];
+      if (known) {
+        return {
+          id: cleanId,
+          name: known.name,
+          image: [
+            { quality: "500x500", link: known.image },
+            { quality: "150x150", link: known.image },
+          ],
+          follower_count: "5000000",
+          type: "artist",
+        };
+      }
+
+      return { id: cleanId, name: cleanId, image: [], type: "artist" };
+    },
+    (val) => Boolean(val && val.name && val.name !== cleanId),
+  );
 }
 
 // ── Suggestions & Top Searches ─────────────────────────────────
@@ -1341,48 +1362,64 @@ export async function getSuggestions(
 ): Promise<Song[]> {
   if (!songId) return [];
 
-  // reco.getreco only returns results when ctx=web6dot0 is omitted
-  const direct = await fetchDirectCall(
-    "reco.getreco",
-    { pid: songId },
-    { v4: true, includeCtx: false },
+  const cached = await cache.getOrSet<Song[]>(
+    `jiosaavn:suggestions:${songId}`,
+    600,
+    async () => {
+      // reco.getreco only returns results when ctx=web6dot0 is omitted
+      const direct = await fetchDirectCall(
+        "reco.getreco",
+        { pid: songId },
+        { v4: true, includeCtx: false },
+      );
+
+      let rawList: any[] = [];
+      if (Array.isArray(direct)) {
+        rawList = direct;
+      } else if (direct && typeof direct === "object") {
+        if (Array.isArray(direct[songId])) {
+          rawList = direct[songId];
+        } else {
+          const firstArr = Object.values(direct).find((v) => Array.isArray(v));
+          if (Array.isArray(firstArr)) rawList = firstArr;
+        }
+      }
+
+      if (rawList.length > 0) {
+        return normalizeSongsToCanonical(rawList);
+      }
+
+      const data = await fetchSafe(`/songs/${songId}/suggestions?limit=${limit}`);
+      return normalizeSongsToCanonical(data?.data || []);
+    },
+    (arr) => Array.isArray(arr) && arr.length > 0,
   );
 
-  let rawList: any[] = [];
-  if (Array.isArray(direct)) {
-    rawList = direct;
-  } else if (direct && typeof direct === "object") {
-    if (Array.isArray(direct[songId])) {
-      rawList = direct[songId];
-    } else {
-      const firstArr = Object.values(direct).find((v) => Array.isArray(v));
-      if (Array.isArray(firstArr)) rawList = firstArr;
-    }
-  }
-
-  if (rawList.length > 0) {
-    return normalizeSongsToCanonical(rawList).slice(0, limit);
-  }
-
-  const data = await fetchSafe(`/songs/${songId}/suggestions?limit=${limit}`);
-  return normalizeSongsToCanonical(data?.data || []).slice(0, limit);
+  return cached.slice(0, limit);
 }
 
 export async function getTopSearches(): Promise<any[]> {
-  const direct = await fetchDirectCall(
-    "content.getTopSearches",
-    {},
-    { v4: true },
-  );
-  if (Array.isArray(direct) && direct.length > 0) {
-    return direct.map((t: any) => ({
-      ...t,
-      title: decodeHtmlEntities(t.title || t.name || ""),
-      name: decodeHtmlEntities(t.name || t.title || ""),
-      image: upscaleImageUrl(t.image),
-    }));
-  }
+  return cache.getOrSet<any[]>(
+    "jiosaavn:top_searches",
+    900,
+    async () => {
+      const direct = await fetchDirectCall(
+        "content.getTopSearches",
+        {},
+        { v4: true },
+      );
+      if (Array.isArray(direct) && direct.length > 0) {
+        return direct.map((t: any) => ({
+          ...t,
+          title: decodeHtmlEntities(t.title || t.name || ""),
+          name: decodeHtmlEntities(t.name || t.title || ""),
+          image: upscaleImageUrl(t.image),
+        }));
+      }
 
-  const data = await fetchSafe("/search/top");
-  return data?.data || [];
+      const data = await fetchSafe("/search/top");
+      return data?.data || [];
+    },
+    (arr) => Array.isArray(arr) && arr.length > 0,
+  );
 }

@@ -68,14 +68,14 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({
   const seekTo = usePlayerStore((s) => s.seekTo);
   const setIsPlaying = usePlayerStore((s) => s.setIsPlaying);
   const sleepTimerActive = usePlayerStore((s) => s.sleepTimerActive);
-  const sleepTimerSecondsLeft = usePlayerStore((s) => s.sleepTimerSecondsLeft);
+  const hasSleepTimerSeconds = usePlayerStore((s) => s.sleepTimerSecondsLeft !== null);
   const sleepTimerEndOnTrack = usePlayerStore((s) => s.sleepTimerEndOnTrack);
 
   const queue = useQueueStore((s) => s.queue);
   const queueIndex = useQueueStore((s) => s.queueIndex);
   const next = useQueueStore((s) => s.next);
   const prev = useQueueStore((s) => s.prev);
-  const addLast = useQueueStore((s) => s.addLast);
+  const addBatch = useQueueStore((s) => s.addBatch);
 
   // ── Refs & Synchronization Flags ──────────────────────────────────
   const isRemoteActionRef = useRef(false);
@@ -183,6 +183,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({
   const errorTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const autoplayTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const prefetchTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const errorAbortRef = useRef<AbortController | null>(null);
 
   const revokeActiveBlobUrl = useCallback(() => {
     if (activeBlobUrlRef.current) {
@@ -203,6 +204,10 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({
     if (prefetchTimerRef.current) {
       clearTimeout(prefetchTimerRef.current);
       prefetchTimerRef.current = null;
+    }
+    if (errorAbortRef.current) {
+      errorAbortRef.current.abort();
+      errorAbortRef.current = null;
     }
   }, []);
 
@@ -232,6 +237,18 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({
     }
 
     let isCancelled = false;
+    const loadAbort = new AbortController();
+
+    // Stop previous track immediately while resolving async media URLs
+    if (!audioRef.current.paused) {
+      srcJustChangedRef.current = true;
+      if (srcChangedTimerRef.current) clearTimeout(srcChangedTimerRef.current);
+      srcChangedTimerRef.current = setTimeout(() => {
+        srcJustChangedRef.current = false;
+        srcChangedTimerRef.current = null;
+      }, 3000);
+      audioRef.current.pause();
+    }
 
     const resolveAndHandle = async () => {
       let targetSrc = "";
@@ -258,14 +275,14 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({
           try {
             const title = currentSong.name || "";
             const artist = getArtists(currentSong);
-            const data = await getLosslessStream(title, artist);
+            const data = await getLosslessStream(title, artist, loadAbort.signal);
             if (data?.streamUrl) {
               targetSrc = data.streamUrl;
             }
           } catch {}
         }
 
-        if (!targetSrc) {
+        if (!targetSrc && !isCancelled) {
           targetSrc =
             getBestAudioUrl(currentSong.downloadUrl) ||
             (typeof currentSong.streamUrl === "string" &&
@@ -276,12 +293,13 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({
 
         // Fallback: if no URL available (expired or missing), re-fetch from API
         if (
+          !isCancelled &&
           !targetSrc &&
           currentSong.id &&
           !currentSong.id.startsWith("local_")
         ) {
           try {
-            const data = await resolveStreamUrl(currentSong.id);
+            const data = await resolveStreamUrl(currentSong.id, loadAbort.signal);
             if (data?.streamUrl) {
               targetSrc = data.streamUrl.replace(/&amp;/g, "&");
             } else if (data?.downloadUrl?.length) {
@@ -294,8 +312,10 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({
                 targetSrc || data.streamUrl || null,
               );
             }
-          } catch (e) {
-            console.warn("[Player] Stream URL re-fetch failed:", e);
+          } catch (e: any) {
+            if (e?.name !== "CanceledError" && e?.code !== "ERR_CANCELED") {
+              console.warn("[Player] Stream URL re-fetch failed:", e);
+            }
           }
         }
       }
@@ -374,6 +394,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({
 
     return () => {
       isCancelled = true;
+      loadAbort.abort();
     };
   }, [currentSong?.id, clearPendingPlaybackTimers, revokeActiveBlobUrl, pause, updateCurrentSongMedia]);
 
@@ -492,7 +513,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({
             const normalized = normalizeSongs(songs);
             const existingIds = new Set(useQueueStore.getState().queue.map((s: any) => s.id));
             const newSongs = normalized.filter((s: any) => s.id && !existingIds.has(s.id));
-            newSongs.forEach((s: any) => addLast(s));
+            if (newSongs.length > 0) addBatch(newSongs);
           })
           .catch((err) => {
             lastAutoplayFetchedRef.current = null;
@@ -512,11 +533,11 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({
 
       fetchWithRetry();
     }
-  }, [autoplay, currentSong?.id, queue, queueIndex, addLast]);
+  }, [autoplay, currentSong?.id, queue, queueIndex, addBatch]);
 
   // ── Sleep Timer Countdown Logic ────────────────────────────────────
   useEffect(() => {
-    if (!sleepTimerActive || sleepTimerEndOnTrack || sleepTimerSecondsLeft === null) {
+    if (!sleepTimerActive || sleepTimerEndOnTrack || !hasSleepTimerSeconds) {
       return;
     }
 
@@ -541,7 +562,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({
     }, 1000);
 
     return () => clearInterval(timer);
-  }, [sleepTimerActive, sleepTimerEndOnTrack, sleepTimerSecondsLeft === null]);
+  }, [sleepTimerActive, sleepTimerEndOnTrack, hasSleepTimerSeconds]);
 
   // ── Audio Element Handlers ──────────────────────────────────────
   const handleTimeUpdate = () => {
@@ -607,9 +628,13 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({
                 if (currentSongRef.current?.id !== originSongId) return;
                 const songs: any[] = data?.songs ?? [];
                 if (!songs.length) { pause(); return; }
-                songs.forEach((s) => addLast(s));
+                const normalized = normalizeSongs(songs);
+                const existingIds = new Set(useQueueStore.getState().queue.map((s: any) => s.id));
+                const newSongs = normalized.filter((s: any) => s.id && !existingIds.has(s.id));
+                if (!newSongs.length) { pause(); return; }
+                addBatch(newSongs);
                 // Advance past the now-extended queue
-                const nextSong = useQueueStore.getState().next(repeatMode);
+                const nextSong = useQueueStore.getState().next(usePlayerStore.getState().repeatMode);
                 if (nextSong) playSong(nextSong);
                 else pause();
               })
@@ -681,8 +706,12 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({
       audioRef.current
     ) {
       retriedStreamIdRef.current = failedSong.id;
+      errorAbortRef.current?.abort();
+      const errCtrl = new AbortController();
+      errorAbortRef.current = errCtrl;
       try {
-        const data = await resolveStreamUrl(failedSong.id);
+        const data = await resolveStreamUrl(failedSong.id, errCtrl.signal);
+        if (errCtrl.signal.aborted || currentSongRef.current?.id !== failedSong.id) return;
         const freshSrc = (
           data?.streamUrl ||
           getBestAudioUrl(data?.downloadUrl) ||
@@ -698,6 +727,11 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({
             updateCurrentSongMedia(failedSong.id, data.downloadUrl, freshSrc);
           }
           srcJustChangedRef.current = true;
+          if (srcChangedTimerRef.current) clearTimeout(srcChangedTimerRef.current);
+          srcChangedTimerRef.current = setTimeout(() => {
+            srcJustChangedRef.current = false;
+            srcChangedTimerRef.current = null;
+          }, 3000);
           audioRef.current.crossOrigin = "anonymous";
           audioRef.current.src = freshSrc;
           if (usePlayerStore.getState().isPlaying) {
@@ -705,10 +739,13 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({
           }
           return;
         }
-      } catch (e) {
+      } catch (e: any) {
+        if (e?.name === "CanceledError" || e?.code === "ERR_CANCELED") return;
         console.warn("[AudioEngine] Recovery stream lookup failed:", e);
       }
     }
+
+    if (currentSongRef.current?.id !== failedSong?.id) return;
 
     analytics.logError(`Playback error for ${failedSong?.name || "Unknown"}`, false, {
       song_id: failedSong?.id,
@@ -726,8 +763,9 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({
     // Auto-skip on error after 2s delay only if still on the failed track
     errorTimerRef.current = setTimeout(() => {
       if (currentSongRef.current?.id !== failedSongId) return;
-      if (repeatMode !== "one") {
-        const n = next(repeatMode);
+      const freshRepeat = usePlayerStore.getState().repeatMode;
+      if (freshRepeat !== "one") {
+        const n = next(freshRepeat);
         if (n) playSong(n);
       }
     }, 2000);

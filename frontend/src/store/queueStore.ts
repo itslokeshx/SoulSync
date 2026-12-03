@@ -13,6 +13,7 @@ interface QueueActions {
   setQueue: (songs: Song[], startIndex?: number) => void;
   addNext: (song: Song) => void;
   addLast: (song: Song) => void;
+  addBatch: (songs: Song[]) => void;
   remove: (index: number) => void;
   move: (from: number, to: number) => void;
   clear: () => void;
@@ -56,6 +57,9 @@ export const useQueueStore = create<QueueState & QueueActions>((set, get) => ({
     }),
 
   addLast: (song) => set((s) => ({ queue: [...s.queue, song] })),
+
+  addBatch: (songs) =>
+    set((s) => (songs.length ? { queue: [...s.queue, ...songs] } : s)),
 
   remove: (index) =>
     set((s) => {

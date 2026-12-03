@@ -9,13 +9,17 @@ import { ListeningHistory } from "../models/ListeningHistory.js";
 import { RecommendationEvent } from "../models/RecommendationEvent.js";
 import { User } from "../models/User.js";
 import { redisSet, redisGet, redisDel } from "./redis.js";
+import { cache } from "./cache.js";
 
 const HALF_LIFE_DAYS = 14;
 
 export async function invalidateTasteCache(userId: string): Promise<void> {
   if (!userId || userId === "guest") return;
-  await redisDel(`taste:${userId}`).catch(() => {});
-  await redisDel(`dashboard:${userId}`).catch(() => {});
+  await Promise.allSettled([
+    redisDel(`taste:${userId}`),
+    redisDel(`dashboard:${userId}`),
+    redisDel(`mixset:${userId}`),
+  ]);
   try {
     const { UserMixSet } = await import("../models/UserMixSet.js");
     await UserMixSet.deleteMany({ userId: new mongoose.Types.ObjectId(userId) });
@@ -27,8 +31,16 @@ export async function computeUserTasteProfile(userId: string): Promise<IUserTast
   const now = Date.now();
 
   const [history, events, userDoc] = await Promise.all([
-    ListeningHistory.find({ userId: userObjId }).sort({ playedAt: -1 }).limit(500).lean(),
-    RecommendationEvent.find({ userId: userObjId }).sort({ timestamp: -1 }).limit(1000).lean(),
+    ListeningHistory.find({ userId: userObjId })
+      .select("artist playedAt language songId")
+      .sort({ playedAt: -1 })
+      .limit(500)
+      .lean(),
+    RecommendationEvent.find({ userId: userObjId })
+      .select("artistName timestamp weight eventType completionPercent")
+      .sort({ timestamp: -1 })
+      .limit(1000)
+      .lean(),
     User.findById(userId).select("likedSongs preferences").lean(),
   ]);
 
@@ -238,6 +250,8 @@ export async function getUserTasteProfile(userId: string): Promise<IUserTastePro
     return existing;
   }
 
-  // Recompute stale profile or initial profile
-  return computeUserTasteProfile(userId);
+  // Recompute stale profile or initial profile (coalesced per user)
+  return cache.singleFlight(`taste:compute:${userId}`, () =>
+    computeUserTasteProfile(userId),
+  );
 }

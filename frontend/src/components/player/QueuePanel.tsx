@@ -44,8 +44,8 @@ export const QueuePanel = ({
   }, [queueIndex, currentSong?.id]);
 
   // ── Autoplay preview ─────────────────────────────────────────────
-  const { autoplay } = usePlayerStore();
-  const { addLast } = useQueueStore();
+  const autoplay = usePlayerStore((s) => s.autoplay);
+  const addLast = useQueueStore((s) => s.addLast);
   const [autoplaySongs, setAutoplaySongs] = useState<any[]>([]);
   const [autoplayLoading, setAutoplayLoading] = useState(false);
   const [autoplayFilter, setAutoplayFilter] = useState<"similar" | "popular" | "discover">("similar");

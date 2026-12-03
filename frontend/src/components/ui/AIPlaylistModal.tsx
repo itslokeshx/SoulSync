@@ -10,6 +10,7 @@ import {
   RotateCcw,
 } from "lucide-react";
 import { useNavigate } from "react-router-dom";
+import { useShallow } from "zustand/react/shallow";
 import { useUIStore } from "../../store/uiStore";
 import { useAuthGate } from "../../hooks/useAuthGate";
 import { useApp } from "../../context/AppContext";
@@ -39,7 +40,12 @@ const MOOD_CHIPS = [
 ];
 
 export function AIPlaylistModal() {
-  const { aiPlaylistOpen, closeAIPlaylist } = useUIStore();
+  const { aiPlaylistOpen, closeAIPlaylist } = useUIStore(
+    useShallow((s) => ({
+      aiPlaylistOpen: s.aiPlaylistOpen,
+      closeAIPlaylist: s.closeAIPlaylist,
+    })),
+  );
   const { playSong } = useApp();
   const { gate } = useAuthGate();
   const navigate = useNavigate();

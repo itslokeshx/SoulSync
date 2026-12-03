@@ -1,4 +1,5 @@
 import { useEffect, useCallback, useRef } from "react";
+import { useShallow } from "zustand/react/shallow";
 import { useAnnouncementStore } from "../store/announcementStore";
 import {
   getLastSeenWhatsNewVersion,
@@ -19,6 +20,9 @@ let lastFetchTime = 0;
 const CACHE_DURATION = 60000; // 60 seconds
 let consecutiveFailures = 0;
 const MAX_FAILURES_BEFORE_STOP = 3;
+let inFlightAnnouncementsFetch: Promise<void> | null = null;
+let sharedResumeListener: { remove: () => void } | null = null;
+let sharedResumeRefCount = 0;
 
 export function useAnnouncements() {
   const { isAuthenticated } = useAuth();
@@ -39,12 +43,41 @@ export function useAnnouncements() {
     setPanelOpen,
     setLoading,
     setShownAutoPopupThisSession,
-  } = useAnnouncementStore();
+  } = useAnnouncementStore(
+    useShallow((s) => ({
+      announcements: s.announcements,
+      seenIds: s.seenIds,
+      lastSeenVersion: s.lastSeenVersion,
+      isModalOpen: s.isModalOpen,
+      activeModalAnnouncement: s.activeModalAnnouncement,
+      isPanelOpen: s.isPanelOpen,
+      loading: s.loading,
+      setAnnouncements: s.setAnnouncements,
+      setSeenIds: s.setSeenIds,
+      setLastSeenVersion: s.setLastSeenVersion,
+      openModal: s.openModal,
+      closeModal: s.closeModal,
+      togglePanel: s.togglePanel,
+      setPanelOpen: s.setPanelOpen,
+      setLoading: s.setLoading,
+      setShownAutoPopupThisSession: s.setShownAutoPopupThisSession,
+    })),
+  );
 
   // Use a ref to avoid putting announcements in callback deps (which causes infinite re-render loops)
   const announcementsRef = useRef(announcements);
   announcementsRef.current = announcements;
   const hasFetched = useRef(false);
+  const autoPopupTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (autoPopupTimerRef.current) {
+        clearTimeout(autoPopupTimerRef.current);
+        autoPopupTimerRef.current = null;
+      }
+    };
+  }, []);
 
   const markSeen = useCallback(async (id: string) => {
     await saveSeenId(id);
@@ -124,8 +157,9 @@ export function useAnnouncements() {
     }
 
     if (winner) {
-      // Auto popup with delay
-      setTimeout(() => {
+      if (autoPopupTimerRef.current) clearTimeout(autoPopupTimerRef.current);
+      autoPopupTimerRef.current = setTimeout(() => {
+        autoPopupTimerRef.current = null;
         openModal(winner);
         setShownAutoPopupThisSession(true);
         // Mark it as seen by ID to prevent double popup
@@ -143,6 +177,11 @@ export function useAnnouncements() {
       return;
     }
 
+    // Coalesce concurrent initializations across multiple mounted components
+    if (inFlightAnnouncementsFetch) {
+      return inFlightAnnouncementsFetch;
+    }
+
     // Avoid double fetching / spamming
     const cached = announcementsRef.current;
     if (!force && Date.now() - lastFetchTime < CACHE_DURATION && cached.length > 0) {
@@ -150,68 +189,74 @@ export function useAnnouncements() {
       return;
     }
 
-    setLoading(true);
-    try {
-      const res = await getActiveAnnouncements();
-      const active = res.announcements || [];
-      setAnnouncements(active);
-      lastFetchTime = Date.now();
-      consecutiveFailures = 0; // Reset on success
+    inFlightAnnouncementsFetch = (async () => {
+      setLoading(true);
+      try {
+        const res = await getActiveAnnouncements();
+        const active = res.announcements || [];
+        setAnnouncements(active);
+        lastFetchTime = Date.now();
+        consecutiveFailures = 0; // Reset on success
 
-      if (isAuthenticated) {
-        const serverSeenIds = res.seenAnnouncements || [];
-        const serverVersion = res.lastSeenWhatsNewVersion || "";
+        if (isAuthenticated) {
+          const serverSeenIds = res.seenAnnouncements || [];
+          const serverVersion = res.lastSeenWhatsNewVersion || "";
 
-        const localSeenIds = await getSeenAnnouncementIds();
-        const localSeenVersion = await getLastSeenWhatsNewVersion();
+          const localSeenIds = await getSeenAnnouncementIds();
+          const localSeenVersion = await getLastSeenWhatsNewVersion();
 
-        const allSeenIds = Array.from(new Set([...localSeenIds, ...serverSeenIds]));
+          const allSeenIds = Array.from(new Set([...localSeenIds, ...serverSeenIds]));
 
-        // Reconcile missing local seen IDs
-        const missingLocally = serverSeenIds.filter(id => !localSeenIds.includes(id));
-        for (const id of missingLocally) {
-          await saveSeenId(id);
-        }
-
-        // Reconcile missing server seen IDs
-        const missingOnServer = localSeenIds.filter(id => !serverSeenIds.includes(id));
-        for (const id of missingOnServer) {
-          try {
-            await markAnnouncementSeen(id);
-          } catch (err) {
-            console.error(`Failed to sync seen announcement ${id} to server:`, err);
+          // Reconcile missing local seen IDs
+          const missingLocally = serverSeenIds.filter((id) => !localSeenIds.includes(id));
+          if (missingLocally.length > 0) {
+            await Promise.all(missingLocally.map((id) => saveSeenId(id)));
           }
-        }
 
-        // Reconcile version
-        if (serverVersion && (!localSeenVersion || compareVersions(localSeenVersion, serverVersion))) {
-          await saveLastSeenVersion(serverVersion);
-          setLastSeenVersion(serverVersion);
-        } else if (localSeenVersion && (!serverVersion || compareVersions(serverVersion, localSeenVersion))) {
-          try {
-            await markWhatsNewVersionSeen(localSeenVersion);
-          } catch (err) {
-            console.error("Failed to sync seen version to server:", err);
+          // Reconcile missing server seen IDs in parallel
+          const missingOnServer = localSeenIds.filter((id) => !serverSeenIds.includes(id));
+          if (missingOnServer.length > 0) {
+            await Promise.allSettled(
+              missingOnServer.map((id) =>
+                markAnnouncementSeen(id).catch((err) => {
+                  console.error(`Failed to sync seen announcement ${id} to server:`, err);
+                }),
+              ),
+            );
           }
+
+          // Reconcile version
+          if (serverVersion && (!localSeenVersion || compareVersions(localSeenVersion, serverVersion))) {
+            await saveLastSeenVersion(serverVersion);
+            setLastSeenVersion(serverVersion);
+          } else if (localSeenVersion && (!serverVersion || compareVersions(serverVersion, localSeenVersion))) {
+            try {
+              await markWhatsNewVersionSeen(localSeenVersion);
+            } catch (err) {
+              console.error("Failed to sync seen version to server:", err);
+            }
+          }
+
+          setSeenIds(allSeenIds);
         }
 
-        setSeenIds(allSeenIds);
+        await evaluateAutoPopup(active);
+      } catch (err) {
+        consecutiveFailures++;
+        if (consecutiveFailures <= 1) {
+          console.warn("[Announcements] Fetch failed (offline/network error) — will not retry further.", err);
+        }
+        if (cached.length > 0) {
+          await evaluateAutoPopup(cached);
+        }
+      } finally {
+        setLoading(false);
+        inFlightAnnouncementsFetch = null;
       }
+    })();
 
-      await evaluateAutoPopup(active);
-    } catch (err) {
-      consecutiveFailures++;
-      if (consecutiveFailures <= 1) {
-        console.warn("[Announcements] Fetch failed (offline/network error) — will not retry further.", err);
-      }
-      // Fallback: evaluate auto-popup with already cached list if we have it
-      if (cached.length > 0) {
-        await evaluateAutoPopup(cached);
-      }
-    } finally {
-      setLoading(false);
-    }
-  }, [setAnnouncements, setLoading, evaluateAutoPopup, isAuthenticated]);
+    return inFlightAnnouncementsFetch;
+  }, [setAnnouncements, setLoading, evaluateAutoPopup, isAuthenticated, setLastSeenVersion, setSeenIds]);
 
   // Hook initialization — fetch only once on mount
   useEffect(() => {
@@ -220,12 +265,13 @@ export function useAnnouncements() {
 
     fetchActiveAnnouncements();
 
-    // Fetch on app resume (Capacitor native)
-    let listener: any = null;
+    let cancelled = false;
+    sharedResumeRefCount += 1;
     const registerResumeListener = async () => {
-      if (isNative()) {
+      if (isNative() && !sharedResumeListener) {
         const { App } = await import("@capacitor/app");
-        listener = await App.addListener("resume", () => {
+        if (cancelled || sharedResumeRefCount <= 0 || sharedResumeListener) return;
+        sharedResumeListener = await App.addListener("resume", () => {
           consecutiveFailures = 0; // Reset failures on resume
           fetchActiveAnnouncements(true);
         });
@@ -234,8 +280,11 @@ export function useAnnouncements() {
     registerResumeListener();
 
     return () => {
-      if (listener) {
-        listener.remove();
+      cancelled = true;
+      sharedResumeRefCount = Math.max(0, sharedResumeRefCount - 1);
+      if (sharedResumeRefCount === 0 && sharedResumeListener) {
+        sharedResumeListener.remove();
+        sharedResumeListener = null;
       }
     };
   // eslint-disable-next-line react-hooks/exhaustive-deps

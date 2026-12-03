@@ -42,6 +42,7 @@ const AnnouncementSchema = new Schema<IAnnouncement>(
 );
 
 // Indexes
+AnnouncementSchema.index({ active: 1, priority: -1, createdAt: -1 });
 AnnouncementSchema.index({ active: 1, type: 1, createdAt: -1 });
 
 export const Announcement = mongoose.model<IAnnouncement>(

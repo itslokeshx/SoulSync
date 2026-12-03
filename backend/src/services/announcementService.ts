@@ -25,37 +25,42 @@ export const AnnouncementService = {
   },
 
   async getActiveAnnouncements(): Promise<any[]> {
-    const cached = await cache.get<{ announcements: any[] }>(CACHE_KEY);
-    if (cached && cached.announcements) {
-      return cached.announcements;
-    }
-
-    const now = new Date();
-    const activeList = await Announcement.find({
-      active: true,
-      $or: [
-        { expiresAt: { $exists: false } },
-        { expiresAt: null },
-        { expiresAt: { $gt: now } },
-      ],
-    }).sort({ priority: -1, createdAt: -1 });
-
-    await cache.set(CACHE_KEY, { announcements: activeList }, 3600); // 1 hour cache
-    return activeList;
+    const result = await cache.getOrSet<{ announcements: any[] }>(
+      CACHE_KEY,
+      3600,
+      async () => {
+        const now = new Date();
+        const activeList = await Announcement.find({
+          active: true,
+          $or: [
+            { expiresAt: { $exists: false } },
+            { expiresAt: null },
+            { expiresAt: { $gt: now } },
+          ],
+        })
+          .sort({ priority: -1, createdAt: -1 })
+          .lean();
+        return { announcements: activeList };
+      },
+      (val) => Array.isArray(val?.announcements),
+    );
+    return result.announcements || [];
   },
 
   async getAnnouncementStateForUser(userId: string, activeList: any[]) {
-    const user = await User.findById(userId);
+    const user = await User.findById(userId)
+      .select("seenAnnouncements lastSeenWhatsNewVersion")
+      .lean();
     if (!user) return null;
     return {
       announcements: activeList,
-      seenAnnouncements: user.seenAnnouncements.map((s) => s.announcementId),
+      seenAnnouncements: (user.seenAnnouncements || []).map((s) => s.announcementId),
       lastSeenWhatsNewVersion: user.lastSeenWhatsNewVersion,
     };
   },
 
   async getAllAnnouncements(): Promise<any[]> {
-    return Announcement.find({}).sort({ createdAt: -1 });
+    return Announcement.find({}).sort({ createdAt: -1 }).lean();
   },
 
   async createAnnouncement(data: any) {

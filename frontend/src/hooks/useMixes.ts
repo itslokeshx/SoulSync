@@ -10,6 +10,7 @@ export const useMixes = () => {
   return useQuery({
     queryKey: ['mixes', user?._id],
     queryFn: () => (user ? api.getMixes() : api.getGuestMixes()),
+    enabled: isOnline,
     staleTime: 60 * 60 * 1000, // 1 hour stale time, cache updates weekly on backend
     retry: 2,
   });

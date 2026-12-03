@@ -1,5 +1,3 @@
-import packageJson from "../../package.json";
-
 export const APK_DOWNLOAD_URL = "https://sourceforge.net/projects/soulsync/files/v5.1.2/SoulSync_5.1.2.apk/download";
 export const GITHUB_REPO_URL = "https://github.com/itslokeshx/SoulSync";
 

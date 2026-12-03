@@ -47,5 +47,6 @@ const UserMixSetSchema = new Schema<IUserMixSet>(
 );
 
 UserMixSetSchema.index({ userId: 1, weekOf: -1 });
+UserMixSetSchema.index({ generatedAt: 1 }, { expireAfterSeconds: 30 * 24 * 60 * 60 });
 
 export const UserMixSet = mongoose.model<IUserMixSet>("UserMixSet", UserMixSetSchema);

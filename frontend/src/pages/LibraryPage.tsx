@@ -32,7 +32,7 @@ export default function LibraryPage() {
   const { user } = useAuth();
   const { gate } = useAuthGate();
   const { likedSongs } = useApp();
-  const { openAIPlaylist } = useUIStore();
+  const openAIPlaylist = useUIStore((s) => s.openAIPlaylist);
   const [playlists, setPlaylists] = useState<Playlist[]>([]);
   const [loading, setLoading] = useState(true);
   const [showCreate, setShowCreate] = useState(false);

@@ -1,4 +1,5 @@
 import { Router, Response } from "express";
+import mongoose from "mongoose";
 import { User } from "../models/User.js";
 import { ListeningHistory } from "../models/ListeningHistory.js";
 import { hydrateSongsWithCatalog } from "../services/jiosaavn.js";
@@ -17,7 +18,8 @@ router.get(
   authMiddleware,
   async (req: AuthRequest, res: Response): Promise<void> => {
     try {
-      const user = await User.findById(req.userId);
+      res.setHeader("Cache-Control", "private, no-store");
+      const user = await User.findById(req.userId).lean();
       if (!user) {
         res.status(404).json({ error: "User not found" });
         return;
@@ -177,6 +179,7 @@ router.get(
   softAuth,
   async (req: SoftAuthRequest, res: Response): Promise<void> => {
     try {
+      res.setHeader("Cache-Control", "private, no-store");
       if (!req.userId) {
         res.json({ history: [], total: 0, page: 1, limit: 20 });
         return;
@@ -185,14 +188,16 @@ router.get(
       const page = parseInt(req.query.page as string) || 1;
       const skip = (page - 1) * limit;
 
-      const history = await ListeningHistory.find({ userId: req.userId })
-        .sort({ playedAt: -1 })
-        .skip(skip)
-        .limit(limit);
-
-      const total = await ListeningHistory.countDocuments({
-        userId: req.userId,
-      });
+      const [history, total] = await Promise.all([
+        ListeningHistory.find({ userId: req.userId })
+          .sort({ playedAt: -1 })
+          .skip(skip)
+          .limit(limit)
+          .lean(),
+        ListeningHistory.countDocuments({
+          userId: req.userId,
+        }),
+      ]);
 
       res.json({ history, total, page, limit });
     } catch (err) {
@@ -224,6 +229,7 @@ router.post(
       if (!exists) {
         user.likedSongs.unshift(song);
         await user.save();
+        redisDel(`dashboard:${req.userId}`).catch(() => {});
       }
 
       res.json({ success: true, likedCount: user.likedSongs.length });
@@ -271,11 +277,14 @@ router.get(
   softAuth,
   async (req: SoftAuthRequest, res: Response): Promise<void> => {
     try {
+      res.setHeader("Cache-Control", "private, no-store");
       if (!req.userId) {
         res.json({ followedArtists: [] });
         return;
       }
-      const user = await User.findById(req.userId);
+      const user = await User.findById(req.userId)
+        .select("followedArtists")
+        .lean();
       res.json({ followedArtists: user?.followedArtists || [] });
     } catch (err) {
       console.error("[User] Get followed artists error:", err);
@@ -408,6 +417,7 @@ router.delete(
       }
 
       await user.save();
+      redisDel(`dashboard:${req.userId}`).catch(() => {});
       res.json({ success: true, likedCount: user.likedSongs.length });
     } catch (err) {
       console.error("[User] Unlike error:", err);
@@ -422,6 +432,7 @@ router.get(
   softAuth,
   async (req: SoftAuthRequest, res: Response): Promise<void> => {
     try {
+      res.setHeader("Cache-Control", "private, no-store");
       if (!req.userId) {
         res.json({ likedSongs: [] });
         return;
@@ -443,6 +454,7 @@ router.get(
   softAuth,
   async (req: SoftAuthRequest, res: Response): Promise<void> => {
     try {
+      res.setHeader("Cache-Control", "private, no-store");
       if (!req.userId) {
         res.json({
           totalSongsPlayed: 0,
@@ -453,54 +465,65 @@ router.get(
         });
         return;
       }
-      const user = await User.findById(req.userId).select(
-        "totalListeningTime likedSongs",
-      );
-      const totalPlayed = await ListeningHistory.countDocuments({
-        userId: req.userId,
-      });
+      const userObjId = mongoose.Types.ObjectId.isValid(req.userId)
+        ? new mongoose.Types.ObjectId(req.userId)
+        : null;
 
-      // Top artists — split comma-separated artist strings
-      const topArtists = await ListeningHistory.aggregate([
-        { $match: { userId: user?._id } },
-        {
-          $group: {
-            _id: "$artist",
-            count: { $sum: 1 },
-            albumArt: { $first: "$albumArt" },
-          },
-        },
-        { $sort: { count: -1 } },
-        { $limit: 10 },
+      const [user, totalPlayed, aggFacet] = await Promise.all([
+        User.findById(req.userId)
+          .select("totalListeningTime likedSongs")
+          .lean(),
+        ListeningHistory.countDocuments({
+          userId: req.userId,
+        }),
+        userObjId
+          ? ListeningHistory.aggregate([
+              { $match: { userId: userObjId } },
+              {
+                $facet: {
+                  topArtists: [
+                    {
+                      $group: {
+                        _id: "$artist",
+                        count: { $sum: 1 },
+                        albumArt: { $first: "$albumArt" },
+                      },
+                    },
+                    { $sort: { count: -1 } },
+                    { $limit: 10 },
+                  ],
+                  topSongs: [
+                    {
+                      $group: {
+                        _id: "$songId",
+                        title: { $first: "$title" },
+                        artist: { $first: "$artist" },
+                        albumArt: { $first: "$albumArt" },
+                        count: { $sum: 1 },
+                      },
+                    },
+                    { $sort: { count: -1 } },
+                    { $limit: 10 },
+                  ],
+                  languageBreakdown: [
+                    {
+                      $match: {
+                        language: { $exists: true, $ne: "" },
+                      },
+                    },
+                    { $group: { _id: "$language", count: { $sum: 1 } } },
+                    { $sort: { count: -1 } },
+                  ],
+                },
+              },
+            ])
+          : Promise.resolve([]),
       ]);
 
-      // Top songs
-      const topSongs = await ListeningHistory.aggregate([
-        { $match: { userId: user?._id } },
-        {
-          $group: {
-            _id: "$songId",
-            title: { $first: "$title" },
-            artist: { $first: "$artist" },
-            albumArt: { $first: "$albumArt" },
-            count: { $sum: 1 },
-          },
-        },
-        { $sort: { count: -1 } },
-        { $limit: 10 },
-      ]);
-
-      // Language breakdown — only include entries that have a language
-      const languageBreakdown = await ListeningHistory.aggregate([
-        {
-          $match: {
-            userId: user?._id,
-            language: { $exists: true, $ne: "" },
-          },
-        },
-        { $group: { _id: "$language", count: { $sum: 1 } } },
-        { $sort: { count: -1 } },
-      ]);
+      const facets = aggFacet[0] || {};
+      const topArtists = user ? facets.topArtists || [] : [];
+      const topSongs = user ? facets.topSongs || [] : [];
+      const languageBreakdown = user ? facets.languageBreakdown || [] : [];
 
       res.json({
         totalSongsPlayed: totalPlayed,
@@ -523,6 +546,7 @@ router.get(
   authMiddleware,
   async (req: AuthRequest, res: Response): Promise<void> => {
     try {
+      res.setHeader("Cache-Control", "private, no-store");
       if (!req.userId) {
         res.status(401).json({ error: "Authentication required" });
         return;

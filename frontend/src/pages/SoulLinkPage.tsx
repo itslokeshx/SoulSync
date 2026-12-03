@@ -23,6 +23,7 @@ import {
   LogOut,
   Volume2,
 } from "lucide-react";
+import { useShallow } from "zustand/react/shallow";
 import { useDuoStore } from "../duo/duoStore";
 import { useNetwork } from "../providers/NetworkProvider";
 import { useAuth } from "../auth/AuthContext";
@@ -407,7 +408,18 @@ export default function SoulLinkPage() {
     role,
     socketConnected,
     messages,
-  } = useDuoStore();
+  } = useDuoStore(
+    useShallow((s) => ({
+      active: s.active,
+      partnerConnected: s.partnerConnected,
+      partnerName: s.partnerName,
+      roomCode: s.roomCode,
+      myName: s.myName,
+      role: s.role,
+      socketConnected: s.socketConnected,
+      messages: s.messages,
+    })),
+  );
 
   const [tab, setTab] = useState<"create" | "join">("create");
   const [name, setName] = useState(user?.name || "");

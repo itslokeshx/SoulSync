@@ -75,7 +75,7 @@ export async function downloadSong(
   impactFeedback("medium");
 
   try {
-    const response = await fetch(url);
+    const response = await fetch(url, { signal: AbortSignal.timeout(60000) });
     if (!response.ok) throw new Error("Download failed");
 
     // ── Stream-based progress tracking ──

@@ -4,6 +4,7 @@ import { createServer } from "http";
 import cors from "cors";
 import helmet from "helmet";
 import cookieParser from "cookie-parser";
+import compression from "compression";
 import mongoose from "mongoose";
 import winston from "winston";
 import { connectMongoDB, stopMongoReconnect } from "./services/mongodb.js";
@@ -85,6 +86,29 @@ app.use(
 );
 app.use(express.json({ limit: "5mb" }));
 app.use(cookieParser());
+app.use(
+  compression({
+    threshold: 1024,
+    filter: (req, res) => {
+      if (req.headers["x-no-compression"]) return false;
+      const accept = String(req.headers.accept || "");
+      if (accept.includes("text/event-stream")) return false;
+      return compression.filter(req, res);
+    },
+  }),
+);
+
+// Health check runs before global rate limiter so keep-alive pings & platform probes never count against quota
+app.get("/health", (_req, res) => {
+  res.setHeader("Cache-Control", "no-store");
+  res.json({
+    status: "ok",
+    timestamp: new Date().toISOString(),
+    dbReady: mongoose.connection.readyState === 1,
+    musicProvider: getProviderHealth(),
+  });
+});
+
 // React StrictMode in dev mounts every component twice, triggering 4-6 requests
 // per page navigation.  Use a generous limit in dev so you never hit the ceiling
 // during normal work; production keeps the tight security limit.
@@ -110,19 +134,12 @@ app.use("/api/daily-mix", dailyMixRoutes);
 app.use("/api/lossless", losslessRoutes);
 app.use("/api/app", appUpdateRoutes);
 
-// Health check
-app.get("/health", (_req, res) => {
-  res.json({
-    status: "ok",
-    timestamp: new Date().toISOString(),
-    dbReady: mongoose.connection.readyState === 1,
-    musicProvider: getProviderHealth(),
-  });
-});
-
 // Global error middleware (handles sync throws, CORS errors, and invalid JSON/payload sizes)
-app.use((err: any, _req: Request, res: Response, _next: NextFunction) => {
-  if (res.headersSent) return;
+app.use((err: any, _req: Request, res: Response, next: NextFunction) => {
+  if (res.headersSent) {
+    next(err);
+    return;
+  }
   if (err?.message === "Not allowed by CORS") {
     res.status(403).json({ error: "Origin not allowed by CORS" });
     return;
@@ -210,6 +227,7 @@ async function shutdown(signal: string, exitCode = 0): Promise<void> {
   await new Promise<void>((resolve) => {
     io.close(() => resolve());
   });
+  httpServer.closeIdleConnections?.();
   await new Promise<void>((resolve) => {
     httpServer.close(() => resolve());
   });

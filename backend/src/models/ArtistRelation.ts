@@ -16,8 +16,8 @@ export interface IArtistRelation extends Document {
 
 const ArtistRelationSchema = new Schema<IArtistRelation>(
   {
-    artistNameA: { type: String, required: true, index: true },
-    artistNameB: { type: String, required: true, index: true },
+    artistNameA: { type: String, required: true },
+    artistNameB: { type: String, required: true },
     similarityScore: { type: Number, required: true, default: 0.5 },
     sharedGenre: { type: String, default: "" },
     relationType: {
@@ -29,6 +29,7 @@ const ArtistRelationSchema = new Schema<IArtistRelation>(
   { timestamps: true },
 );
 
+ArtistRelationSchema.index({ artistNameA: 1, similarityScore: -1 });
 ArtistRelationSchema.index({ artistNameA: 1, artistNameB: 1 }, { unique: true });
 
 export const ArtistRelation = mongoose.model<IArtistRelation>(

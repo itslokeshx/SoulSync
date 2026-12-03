@@ -1,9 +1,18 @@
 import { X, Music, Clock, Heart } from "lucide-react";
+import { useShallow } from "zustand/react/shallow";
 import { useDuoStore } from "./duoStore";
 
 export function DuoEndCard() {
   const { endCardOpen, setEndCardOpen, songHistory, partnerName, fullReset } =
-    useDuoStore();
+    useDuoStore(
+      useShallow((s) => ({
+        endCardOpen: s.endCardOpen,
+        setEndCardOpen: s.setEndCardOpen,
+        songHistory: s.songHistory,
+        partnerName: s.partnerName,
+        fullReset: s.fullReset,
+      })),
+    );
 
   if (!endCardOpen) return null;
 

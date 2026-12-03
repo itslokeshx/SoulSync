@@ -2,7 +2,7 @@ import { DuoSession } from "../models/DuoSession.js";
 
 export const DuoSessionService = {
   async getSessionByCode(code: string) {
-    return DuoSession.findOne({ code });
+    return DuoSession.findOne({ code }).lean();
   },
 
   async updateSession(code: string, updates: any) {

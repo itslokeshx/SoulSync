@@ -27,12 +27,16 @@ import { onImgErr } from "../lib/helpers";
 import { isNative } from "../utils/platform";
 import { useApkDownloadUrl } from "../hooks/useApkDownloadUrl";
 import toast from "react-hot-toast";
-import { FeedbackModal } from "../components/ui/FeedbackModal";
-import { FeedbackHistoryModal } from "../components/ui/FeedbackHistoryModal";
 import { useAnnouncements } from "../hooks/useAnnouncements";
 import { analytics } from "../services/analytics";
 import { markWrapped2026Seen, useWrappedUnseen } from "../utils/wrappedNotice";
 
+const FeedbackModal = lazy(() =>
+  import("../components/ui/FeedbackModal").then((m) => ({ default: m.FeedbackModal })),
+);
+const FeedbackHistoryModal = lazy(() =>
+  import("../components/ui/FeedbackHistoryModal").then((m) => ({ default: m.FeedbackHistoryModal })),
+);
 const WrappedModal = lazy(() => import("../components/wrapped/WrappedModal"));
 
 const ALL_LANGUAGES = [
@@ -744,16 +748,24 @@ export default function ProfilePage() {
         <LogOut size={14} /> Sign Out
       </button>
 
-      <FeedbackModal
-        isOpen={isFeedbackOpen}
-        onClose={() => setIsFeedbackOpen(false)}
-        onRefreshUnread={checkUnreadReplies}
-      />
-      <FeedbackHistoryModal
-        isOpen={isHistoryOpen}
-        onClose={() => setIsHistoryOpen(false)}
-        onRefreshUnread={checkUnreadReplies}
-      />
+      {isFeedbackOpen && (
+        <Suspense fallback={null}>
+          <FeedbackModal
+            isOpen={isFeedbackOpen}
+            onClose={() => setIsFeedbackOpen(false)}
+            onRefreshUnread={checkUnreadReplies}
+          />
+        </Suspense>
+      )}
+      {isHistoryOpen && (
+        <Suspense fallback={null}>
+          <FeedbackHistoryModal
+            isOpen={isHistoryOpen}
+            onClose={() => setIsHistoryOpen(false)}
+            onRefreshUnread={checkUnreadReplies}
+          />
+        </Suspense>
+      )}
 
       {wrappedOpen && (
         <Suspense

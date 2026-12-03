@@ -32,9 +32,11 @@ export async function searchAlbums(
 export async function searchArtists(
   query: string,
   _limit = 10,
+  signal?: AbortSignal,
 ): Promise<Artist[]> {
   const { data } = await api.get("/api/search/smart", {
     params: { q: query },
+    signal,
     timeout: SEARCH_TIMEOUT,
   });
   return data?.artists || [];
@@ -53,17 +55,25 @@ export const getSongById = async (id: string): Promise<Song | null> => {
   }
 };
 
-export async function getAlbum(albumId: string): Promise<Album | null> {
+export async function getAlbum(
+  albumId: string,
+  signal?: AbortSignal,
+): Promise<Album | null> {
   const { data } = await api.get("/api/search/album", {
     params: { id: albumId },
+    signal,
     timeout: SEARCH_TIMEOUT,
   });
   return data || null;
 }
 
-export async function getArtist(artistId: string): Promise<Artist | null> {
+export async function getArtist(
+  artistId: string,
+  signal?: AbortSignal,
+): Promise<Artist | null> {
   const { data } = await api.get("/api/search/artist", {
     params: { id: artistId },
+    signal,
     timeout: SEARCH_TIMEOUT,
   });
   return data || null;
@@ -72,9 +82,11 @@ export async function getArtist(artistId: string): Promise<Artist | null> {
 export async function getArtistSongs(
   artistId: string,
   page = 1,
+  signal?: AbortSignal,
 ): Promise<Song[]> {
   const { data } = await api.get("/api/search/artist/songs", {
     params: { id: artistId, page },
+    signal,
     timeout: SEARCH_TIMEOUT,
   });
   return data || [];

@@ -4,6 +4,7 @@ import { Playlist } from "../models/Playlist.js";
 import { User } from "../models/User.js";
 import { fetchSongById, hydrateSongsWithCatalog, Song } from "./jiosaavn.js";
 import { redisGet, redisSet, redisDel } from "./redis.js";
+import { cache } from "./cache.js";
 import {
   getTasteProfile,
   generateSeedAnchoredBatch,
@@ -86,16 +87,15 @@ export async function buildDashboard(
   userName: string,
 ): Promise<DashboardResponse> {
   const isGuest = userId === "guest";
-
-  // Check cache (skip in development for fresh Made For You on every reload)
   const cacheKey = `dashboard:${userId}`;
   const isDev = process.env.NODE_ENV !== "production";
+
   if (!isDev) {
     const cached = await redisGet(cacheKey);
     if (cached) {
       try {
         const parsed = JSON.parse(cached);
-        const ttl = isGuest ? 30 * 60 * 1000 : 2 * 60 * 1000;
+        const ttl = isGuest ? 30 * 60 * 1000 : 90 * 1000;
         if (Date.now() - parsed.generatedAt < ttl) {
           return parsed;
         }
@@ -104,6 +104,19 @@ export async function buildDashboard(
       }
     }
   }
+
+  return cache.singleFlight(cacheKey, () =>
+    computeDashboard(userId, userName, isGuest, cacheKey, isDev),
+  );
+}
+
+async function computeDashboard(
+  userId: string,
+  userName: string,
+  isGuest: boolean,
+  cacheKey: string,
+  isDev: boolean,
+): Promise<DashboardResponse> {
 
   // Run independent database queries in parallel
   let userDoc: any = null;
@@ -199,46 +212,6 @@ export async function buildDashboard(
 
   try {
     if (isGuest) {
-      // Aggregate top global songs across all users from ListeningHistory
-      let trendingWorldwide: Song[] = [];
-      try {
-        const topHistory = await ListeningHistory.aggregate([
-          {
-            $group: {
-              _id: "$songId",
-              playCount: { $sum: 1 },
-              title: { $first: "$title" },
-              artist: { $first: "$artist" },
-              albumArt: { $first: "$albumArt" },
-              duration: { $first: "$duration" },
-              language: { $first: "$language" },
-            },
-          },
-          { $sort: { playCount: -1 } },
-          { $limit: 20 },
-        ]);
-
-        if (topHistory.length > 0) {
-          trendingWorldwide = topHistory.map((h: any) => ({
-            id: h._id,
-            name: h.title,
-            primaryArtists: h.artist || "Unknown Artist",
-            image: h.albumArt || "",
-            album: "",
-            albumId: "",
-            duration: h.duration || 0,
-            language: h.language || "",
-            year: "",
-            streamUrl: null,
-            downloadUrl: [],
-            playCount: h.playCount,
-            url: "",
-          }));
-        }
-      } catch (e) {
-        console.error("[Dashboard] Guest aggregate error:", e);
-      }
-
       const [rawGlobal, english, tamil, hindi] = await Promise.all([
         getIndustryNewReleases(["english", "pop", "french", "spanish", "latin"], 35),
         getIndustryNewReleases(["english"], 20),
@@ -371,9 +344,10 @@ export async function buildDashboard(
     generatedAt: Date.now(),
   };
 
-  // Cache response for guests only (30 min); auth user requests generate fresh personalized recs on every refresh
-  if (!isDev && isGuest) {
-    await redisSet(cacheKey, JSON.stringify(response), 1800).catch(() => {});
+  // Cache guest dashboards for 30 min and auth dashboards for 90s (invalidated on play/like/playlist mutations)
+  if (!isDev) {
+    const ttlSec = isGuest ? 1800 : 90;
+    await redisSet(cacheKey, JSON.stringify(response), ttlSec).catch(() => {});
   }
 
   return response;

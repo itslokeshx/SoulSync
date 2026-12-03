@@ -362,6 +362,7 @@ export function useDuo({
         .catch(() => {
           console.warn("[Duo] Rejoin failed — clearing stale session");
           store.getState().fullReset();
+          disconnectSocket();
           hasConnectedOnceRef.current = false;
         });
     }
@@ -404,6 +405,7 @@ export function useDuo({
       switch (event) {
         // ── Socket connected (first connect or reconnect) ──────
         case "connect": {
+          store.getState().setSocketConnected(true);
           const saved = getPersistedSession();
           const st = store.getState();
           const joinCode = st.roomCode || saved?.roomCode;
@@ -672,6 +674,12 @@ export function useDuo({
         }
 
         // ── Errors ─────────────────────────────────────────────
+        case "disconnect":
+        case "connect_error": {
+          store.getState().setSocketConnected(false);
+          break;
+        }
+
         case "duo:error": {
           callbackRefs.current.addToast(
             data?.message || "SoulLink error",

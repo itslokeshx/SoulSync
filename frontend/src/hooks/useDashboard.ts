@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef, useCallback } from "react";
+import { useState, useEffect, useRef, useCallback, useMemo } from "react";
 import { useAuth } from "../auth/AuthContext";
 import { useMixes } from "./useMixes";
 import { getDashboard, getGuestDashboard, startRadio } from "../api/backend";
@@ -76,7 +76,12 @@ export function useDashboard(onPlay: (song: any, queue?: any[]) => void) {
   useEffect(() => {
     const handleRecentsUpdated = () => {
       setLocalRecents(getRecentlyPlayedFromStorage());
-      try { sessionStorage.clear(); } catch {}
+      try {
+        for (let i = sessionStorage.length - 1; i >= 0; i--) {
+          const k = sessionStorage.key(i);
+          if (k?.startsWith("ss_dashboard")) sessionStorage.removeItem(k);
+        }
+      } catch {}
       if (userId) {
         fetched.current = false;
         fetchDashboard();
@@ -151,7 +156,7 @@ export function useDashboard(onPlay: (song: any, queue?: any[]) => void) {
 
   // Localized Greetings
   const firstName = user?.name?.split(" ")[0] || "there";
-  const { localGreeting, localSubtitle } = (() => {
+  const { localGreeting, localSubtitle } = useMemo(() => {
     const hr = new Date().getHours();
     if (hr >= 5 && hr < 12) {
       return {
@@ -175,188 +180,212 @@ export function useDashboard(onPlay: (song: any, queue?: any[]) => void) {
       localGreeting: `Good night, ${firstName}`,
       localSubtitle: "Late night vibes, just for you",
     };
-  })();
+  }, [firstName]);
 
   // Data processing / transformations — 100% DB/Cloud driven for authenticated users
   const rawRecentlyPlayed = user
     ? (dashboard?.recentlyPlayed || [])
     : localRecents;
-  const normalizedRecentlyPlayed = normalizeSongs(rawRecentlyPlayed);
-  const normalizedNewReleases = normalizeSongs(dashboard?.newReleases?.songs || []);
-  const normalizedLikedSongs = normalizeSongs(dashboard?.likedSongs || []);
-  const normalizedMadeForYou = normalizeSongs(dashboard?.madeForYou?.songs || []);
-  const guestNewReleases = (dashboard?.guestNewReleases || []).map((section: any) => ({
-    title: section.title,
-    songs: normalizeSongs(section.songs || []),
-  }));
-
-  const playlistSongsRaw = (dashboard?.playlists || []).flatMap((p: any) =>
-    (p.songs || []).map((s: any) => ({
-      id: s.songId,
-      name: s.title,
-      primaryArtists: s.artist,
-      image: s.albumArt,
-      duration: s.duration,
-      downloadUrl: s.downloadUrl,
-    }))
+  const normalizedRecentlyPlayed = useMemo(
+    () => normalizeSongs(rawRecentlyPlayed),
+    [rawRecentlyPlayed],
   );
-  const normalizedPlaylistSongs = normalizeSongs(playlistSongsRaw);
+  const normalizedNewReleases = useMemo(
+    () => normalizeSongs(dashboard?.newReleases?.songs || []),
+    [dashboard?.newReleases?.songs],
+  );
+  const normalizedLikedSongs = useMemo(
+    () => normalizeSongs(dashboard?.likedSongs || []),
+    [dashboard?.likedSongs],
+  );
+  const normalizedMadeForYou = useMemo(
+    () => normalizeSongs(dashboard?.madeForYou?.songs || []),
+    [dashboard?.madeForYou?.songs],
+  );
+  const guestNewReleases = useMemo(
+    () =>
+      (dashboard?.guestNewReleases || []).map((section: any) => ({
+        title: section.title,
+        songs: normalizeSongs(section.songs || []),
+      })),
+    [dashboard?.guestNewReleases],
+  );
 
-  // Exclude new releases from Made For You (recently played are kept — they're the user's favorites)
-  const baseExcludeIds = new Set<string>();
-  normalizedNewReleases.forEach((s) => baseExcludeIds.add(s.id));
+  const normalizedPlaylistSongs = useMemo(() => {
+    const playlistSongsRaw = (dashboard?.playlists || []).flatMap((p: any) =>
+      (p.songs || []).map((s: any) => ({
+        id: s.songId,
+        name: s.title,
+        primaryArtists: s.artist,
+        image: s.albumArt,
+        duration: s.duration,
+        downloadUrl: s.downloadUrl,
+      })),
+    );
+    return normalizeSongs(playlistSongsRaw);
+  }, [dashboard?.playlists]);
 
-  // Name-based deduplication helper
-  const cleanNameForDedup = (name: string) =>
-    (name || "").toLowerCase()
-      .replace(/\(.*?\)/g, "")
-      .replace(/\[.*?\]/g, "")
-      .replace(/\s*-\s*(from|feat|ft).*$/i, "")
-      .replace(/[^a-z0-9]/g, "")
-      .trim();
+  const userLangs = user?.preferences?.languages || [];
 
-  // Gather Saved Songs (Recently Played + Liked + Custom Playlists) — deduplicated by name
-  const savedSongs: any[] = [];
-  const savedSeenIds = new Set<string>();
-  const savedSeenNames = new Set<string>();
+  const {
+    row1,
+    row2,
+    row3,
+    suggestionsSongs,
+    mobileGridSongs,
+    mobileSavedPages,
+    madeForYouSongs,
+  } = useMemo(() => {
+    // Exclude new releases from Made For You (recently played are kept — they're the user's favorites)
+    const baseExcludeIds = new Set<string>();
+    normalizedNewReleases.forEach((s) => baseExcludeIds.add(s.id));
 
-  const addSaved = (s: any) => {
-    if (baseExcludeIds.has(s.id) || savedSeenIds.has(s.id)) return;
-    const cleanName = cleanNameForDedup(s.name);
-    if (cleanName && savedSeenNames.has(cleanName)) return;
-    savedSeenIds.add(s.id);
-    if (cleanName) savedSeenNames.add(cleanName);
-    savedSongs.push(s);
-  };
+    // Name-based deduplication helper
+    const cleanNameForDedup = (name: string) =>
+      (name || "").toLowerCase()
+        .replace(/\(.*?\)/g, "")
+        .replace(/\[.*?\]/g, "")
+        .replace(/\s*-\s*(from|feat|ft).*$/i, "")
+        .replace(/[^a-z0-9]/g, "")
+        .trim();
 
-  for (const s of normalizedRecentlyPlayed) addSaved(s);
-  for (const s of normalizedLikedSongs) addSaved(s);
-  for (const s of normalizedPlaylistSongs) addSaved(s);
+    // Gather Saved Songs (Recently Played + Liked + Custom Playlists) — deduplicated by name
+    const savedSongs: any[] = [];
+    const savedSeenIds = new Set<string>();
+    const savedSeenNames = new Set<string>();
 
-  // Gather Recommended Songs — deduplicated by name AND against saved
-  const recommendedSongs: any[] = [];
-  const recSeenIds = new Set<string>();
+    const addSaved = (s: any) => {
+      if (baseExcludeIds.has(s.id) || savedSeenIds.has(s.id)) return;
+      const cleanName = cleanNameForDedup(s.name);
+      if (cleanName && savedSeenNames.has(cleanName)) return;
+      savedSeenIds.add(s.id);
+      if (cleanName) savedSeenNames.add(cleanName);
+      savedSongs.push(s);
+    };
 
-  for (const s of normalizedMadeForYou) {
-    if (baseExcludeIds.has(s.id) || savedSeenIds.has(s.id) || recSeenIds.has(s.id)) continue;
-    const cleanName = cleanNameForDedup(s.name);
-    if (cleanName && savedSeenNames.has(cleanName)) continue;
-    recSeenIds.add(s.id);
-    if (cleanName) savedSeenNames.add(cleanName);
-    recommendedSongs.push(s);
-  }
+    for (const s of normalizedRecentlyPlayed) addSaved(s);
+    for (const s of normalizedLikedSongs) addSaved(s);
+    for (const s of normalizedPlaylistSongs) addSaved(s);
 
-  const row1 = recommendedSongs.slice(0, 10);
-  const row2 = recommendedSongs.slice(10, 20);
-  const row3 = recommendedSongs.slice(20, 30);
+    // Gather Recommended Songs — deduplicated by name AND against saved
+    const recommendedSongs: any[] = [];
+    const recSeenIds = new Set<string>();
 
-  const extraSaved = [...savedSongs];
-  while (row1.length < 10 && extraSaved.length > 0) {
-    row1.push(extraSaved.shift()!);
-  }
-  while (row2.length < 10 && extraSaved.length > 0) {
-    row2.push(extraSaved.shift()!);
-  }
-  while (row3.length < 10 && extraSaved.length > 0) {
-    row3.push(extraSaved.shift()!);
-  }
+    for (const s of normalizedMadeForYou) {
+      if (baseExcludeIds.has(s.id) || savedSeenIds.has(s.id) || recSeenIds.has(s.id)) continue;
+      const cleanName = cleanNameForDedup(s.name);
+      if (cleanName && savedSeenNames.has(cleanName)) continue;
+      recSeenIds.add(s.id);
+      if (cleanName) savedSeenNames.add(cleanName);
+      recommendedSongs.push(s);
+    }
 
-  const suggestionsSongs = [...row1, ...row2, ...row3];
+    const r1 = recommendedSongs.slice(0, 10);
+    const r2 = recommendedSongs.slice(10, 20);
+    const r3 = recommendedSongs.slice(20, 30);
 
-  // Compile list of songs for mobile 3x3 grids (Recently Played + Liked + Playlists + Made For You) to fill exactly 18 slots (2 pages)
-  const allHomeSongs: any[] = [];
-  const homeSeenIds = new Set<string>();
-  const homeSeenNames = new Set<string>();
+    const extraSaved = [...savedSongs];
+    while (r1.length < 10 && extraSaved.length > 0) r1.push(extraSaved.shift()!);
+    while (r2.length < 10 && extraSaved.length > 0) r2.push(extraSaved.shift()!);
+    while (r3.length < 10 && extraSaved.length > 0) r3.push(extraSaved.shift()!);
 
-  const addHomeSong = (s: any) => {
-    if (homeSeenIds.has(s.id)) return;
-    const cleanName = cleanNameForDedup(s.name);
-    if (cleanName && homeSeenNames.has(cleanName)) return;
-    homeSeenIds.add(s.id);
-    if (cleanName) homeSeenNames.add(cleanName);
-    allHomeSongs.push(s);
-  };
+    const suggestions = [...r1, ...r2, ...r3];
 
-  for (const s of normalizedRecentlyPlayed) addHomeSong(s);
-  for (const s of normalizedLikedSongs) addHomeSong(s);
-  for (const s of normalizedPlaylistSongs) addHomeSong(s);
-  for (const s of normalizedMadeForYou) addHomeSong(s);
-  for (const s of suggestionsSongs) addHomeSong(s);
+    // Compile list of songs for mobile 3x3 grids
+    const allHomeSongs: any[] = [];
+    const homeSeenIds = new Set<string>();
+    const homeSeenNames = new Set<string>();
 
-  const mobileGridSongs = allHomeSongs.slice(0, 18);
+    const addHomeSong = (s: any) => {
+      if (homeSeenIds.has(s.id)) return;
+      const cleanName = cleanNameForDedup(s.name);
+      if (cleanName && homeSeenNames.has(cleanName)) return;
+      homeSeenIds.add(s.id);
+      if (cleanName) homeSeenNames.add(cleanName);
+      allHomeSongs.push(s);
+    };
 
-  const mobileSavedPages: any[][] = [];
-  for (let i = 0; i < mobileGridSongs.length; i += 9) {
-    mobileSavedPages.push(mobileGridSongs.slice(i, i + 9));
-  }
+    for (const s of normalizedRecentlyPlayed) addHomeSong(s);
+    for (const s of normalizedLikedSongs) addHomeSong(s);
+    for (const s of normalizedPlaylistSongs) addHomeSong(s);
+    for (const s of normalizedMadeForYou) addHomeSong(s);
+    for (const s of suggestions) addHomeSong(s);
 
-  // Made For You: Recommended songs dynamically generated from Liked Songs, Playlist Songs, Listening History, and Recs
-  const madeForYouSongs = (() => {
-    const list: any[] = [];
-    const seenIds = new Set<string>();
-    const seenNames = new Set<string>();
+    const gridSongs = allHomeSongs.slice(0, 18);
+    const savedPages: any[][] = [];
+    for (let i = 0; i < gridSongs.length; i += 9) {
+      savedPages.push(gridSongs.slice(i, i + 9));
+    }
+
+    // Made For You
+    const mfyList: any[] = [];
+    const mfyIds = new Set<string>();
+    const mfyNames = new Set<string>();
 
     const cleanName = (name: string) =>
       (name || "").toLowerCase().replace(/\(.*?\)/g, "").replace(/[^a-z0-9]/g, "").trim();
 
-    const userLangs = user?.preferences?.languages || [];
-
     const addSong = (s: any) => {
-      if (!s || !s.id || seenIds.has(s.id)) return;
+      if (!s || !s.id || mfyIds.has(s.id)) return;
       const cn = cleanName(s.name);
-      if (cn && seenNames.has(cn)) return;
+      if (cn && mfyNames.has(cn)) return;
 
-      // Check language inline so filtering never reduces the total count below 24
       if (userLangs.length > 0) {
         const filtered = filterByPreferredLanguages([s], userLangs);
         if (filtered.length === 0) return;
       }
 
-      seenIds.add(s.id);
-      if (cn) seenNames.add(cn);
-      list.push(s);
+      mfyIds.add(s.id);
+      if (cn) mfyNames.add(cn);
+      mfyList.push(s);
     };
 
-    // 1. Backend personalized recommendation engine outputs (pure, filtered high-affinity recs)
     for (const s of normalizedMadeForYou) {
       addSong(s);
-      if (list.length >= 24) break;
+      if (mfyList.length >= 24) break;
     }
-
-    // 2. Backfill with user's explicitly liked songs if needed to complete 3 full 8-song rows (24 songs)
-    if (list.length < 24) {
+    if (mfyList.length < 24) {
       for (const s of normalizedLikedSongs) {
         addSong(s);
-        if (list.length >= 24) break;
+        if (mfyList.length >= 24) break;
       }
     }
-
-    // 3. Backfill with user's recently played history if still needed for 24 songs
-    if (list.length < 24) {
+    if (mfyList.length < 24) {
       for (const s of normalizedRecentlyPlayed) {
         addSong(s);
-        if (list.length >= 24) break;
+        if (mfyList.length >= 24) break;
       }
     }
-
-    // 4. Backfill with playlist songs if still needed for 24 songs
-    if (list.length < 24) {
+    if (mfyList.length < 24) {
       for (const s of normalizedPlaylistSongs) {
         addSong(s);
-        if (list.length >= 24) break;
+        if (mfyList.length >= 24) break;
       }
     }
-
-    // 5. Backfill with suggestions if still needed for 24 songs
-    if (list.length < 24) {
-      for (const s of suggestionsSongs) {
+    if (mfyList.length < 24) {
+      for (const s of suggestions) {
         addSong(s);
-        if (list.length >= 24) break;
+        if (mfyList.length >= 24) break;
       }
     }
 
-    return list.slice(0, 24);
-  })();
+    return {
+      row1: r1,
+      row2: r2,
+      row3: r3,
+      suggestionsSongs: suggestions,
+      mobileGridSongs: gridSongs,
+      mobileSavedPages: savedPages,
+      madeForYouSongs: mfyList.slice(0, 24),
+    };
+  }, [
+    normalizedRecentlyPlayed,
+    normalizedNewReleases,
+    normalizedLikedSongs,
+    normalizedPlaylistSongs,
+    normalizedMadeForYou,
+    userLangs,
+  ]);
 
   return {
     loading,

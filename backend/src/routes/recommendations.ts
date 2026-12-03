@@ -25,6 +25,7 @@ router.get(
   authMiddleware,
   async (req: AuthRequest, res: Response): Promise<void> => {
     try {
+      res.setHeader("Cache-Control", "private, no-store");
       const user = await User.findById(req.userId).select("preferences").lean();
       const songs = await getHomeRecommendations(req.userId!, user?.preferences);
 
@@ -109,6 +110,7 @@ router.post(
   softAuth,
   async (req: SoftAuthRequest, res: Response): Promise<void> => {
     try {
+      res.setHeader("Cache-Control", "private, no-store");
       const excludeIds = Array.isArray(req.body.excludeIds) ? req.body.excludeIds : [];
       const limit = typeof req.body.limit === "number" ? req.body.limit : 20;
 

@@ -42,7 +42,7 @@ export interface IRecommendationEvent extends Document {
 
 const RecommendationEventSchema = new Schema<IRecommendationEvent>(
   {
-    userId: { type: Schema.Types.ObjectId, ref: "User", required: true, index: true },
+    userId: { type: Schema.Types.ObjectId, ref: "User", required: true },
     eventType: {
       type: String,
       enum: [
@@ -86,8 +86,9 @@ const RecommendationEventSchema = new Schema<IRecommendationEvent>(
   { timestamps: false },
 );
 
-// Index for fast recency aggregation
+// Index for fast recency & negative-affinity aggregation
 RecommendationEventSchema.index({ userId: 1, timestamp: -1 });
+RecommendationEventSchema.index({ userId: 1, eventType: 1, timestamp: -1 });
 
 // TTL index: keep raw events for 90 days (7,776,000 seconds)
 RecommendationEventSchema.index({ timestamp: 1 }, { expireAfterSeconds: 7776000 });

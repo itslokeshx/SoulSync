@@ -24,7 +24,8 @@ export const Sidebar = () => {
   const { unreadCount } = useAnnouncements();
   const { user } = useAuth();
   const wrappedUnseen = useWrappedUnseen(user?._id);
-  const { active: duoActive, partnerConnected } = useDuoStore();
+  const duoActive = useDuoStore((s) => s.active);
+  const partnerConnected = useDuoStore((s) => s.partnerConnected);
 
   const view =
     location.pathname === "/"

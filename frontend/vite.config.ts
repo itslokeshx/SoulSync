@@ -60,6 +60,9 @@ export default defineConfig({
           if (id.includes("/socket.io-client/") || id.includes("/engine.io-client/")) {
             return "vendor-socket";
           }
+          if (id.includes("/three/")) {
+            return "vendor-three";
+          }
         },
       },
     },

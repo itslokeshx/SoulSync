@@ -4,7 +4,6 @@ import { EqBars } from "../ui/EqBars";
 import { bestImg, getArtists, fmt, onImgErr } from "../../lib/helpers";
 import { FALLBACK_IMG } from "../../lib/constants";
 import { useUIStore } from "../../store/uiStore";
-import { usePlayerStore } from "../../store/playerStore";
 
 interface SongRowProps {
   song: any;

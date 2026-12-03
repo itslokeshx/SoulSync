@@ -1,7 +1,14 @@
+import { useShallow } from "zustand/react/shallow";
 import { useDuoStore } from "./duoStore";
 
 export function DuoHeartbeat() {
-  const { active, partnerConnected, partnerName } = useDuoStore();
+  const { active, partnerConnected, partnerName } = useDuoStore(
+    useShallow((s) => ({
+      active: s.active,
+      partnerConnected: s.partnerConnected,
+      partnerName: s.partnerName,
+    })),
+  );
 
   if (!active) return null;
 

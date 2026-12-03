@@ -1,4 +1,3 @@
-import { App } from "@capacitor/app";
 import { Capacitor } from "@capacitor/core";
 import { CapacitorUpdater } from "@capgo/capacitor-updater";
 import packageJson from "../../package.json";
@@ -22,6 +21,7 @@ export const getCurrentVersion = async () => {
         }
     }
     try {
+        const { App } = await import("@capacitor/app");
         const info = await App.getInfo();
         return info.version;
     } catch {
@@ -31,7 +31,9 @@ export const getCurrentVersion = async () => {
 };
 
 export const getLatestVersion = async () => {
-    const res = await fetch(VERSION_URL + "?t=" + Date.now()); // cache buster
+    const res = await fetch(VERSION_URL + "?t=" + Date.now(), {
+        signal: AbortSignal.timeout(8000),
+    }); // cache buster
     return await res.json();
 };
 

@@ -26,6 +26,7 @@ interface RoomData {
 const MAX_ROOM_MESSAGES = 200;
 const MAX_ROOM_SONG_HISTORY = 100;
 const MAX_QUEUE_LENGTH = 200;
+const MAX_ROOMS = 5000;
 const IDLE_ROOM_TTL_MS = 2 * 60 * 60 * 1000;
 const DISCONNECTED_ROOM_TTL_MS = 10 * 60 * 1000;
 
@@ -65,6 +66,24 @@ function wrapSocketHandler<T extends unknown[]>(
 }
 
 const rooms = new Map<string, RoomData>();
+const socketToRoom = new Map<string, string>();
+
+function deleteRoom(code: string): void {
+  const room = rooms.get(code);
+  if (room) {
+    if (room.host.socketId) socketToRoom.delete(room.host.socketId);
+    if (room.guest.socketId) socketToRoom.delete(room.guest.socketId);
+    rooms.delete(code);
+  }
+}
+
+function setRoom(code: string, room: RoomData): void {
+  if (!rooms.has(code) && rooms.size >= MAX_ROOMS) {
+    const oldestCode = rooms.keys().next().value;
+    if (oldestCode) deleteRoom(oldestCode);
+  }
+  rooms.set(code, room);
+}
 
 // Clean up stale rooms periodically (inactive >2h, or both peers disconnected >10m)
 const roomCleanupTimer = setInterval(
@@ -76,7 +95,7 @@ const roomCleanupTimer = setInterval(
         now - room.lastActivity >
         (bothDisconnected ? DISCONNECTED_ROOM_TTL_MS : IDLE_ROOM_TTL_MS);
       if (stale) {
-        rooms.delete(code);
+        deleteRoom(code);
         debugLog(`[Duo] Cleaned up stale room ${code}`);
       }
     }
@@ -89,14 +108,9 @@ export function stopRoomCleanup(): void {
   clearInterval(roomCleanupTimer);
 }
 
-/** Find which room code a socket belongs to */
+/** O(1) lookup for which room code a socket belongs to */
 function findSocketRoom(socketId: string): string | null {
-  for (const [code, room] of rooms) {
-    if (room.host.socketId === socketId || room.guest.socketId === socketId) {
-      return code;
-    }
-  }
-  return null;
+  return socketToRoom.get(socketId) ?? null;
 }
 
 /** Pretty-print room state for debug */
@@ -139,12 +153,14 @@ export function setupRoomHandlers(io: Server, socket: Socket): void {
       const prevRoomCode = findSocketRoom(socket.id);
       if (prevRoomCode && prevRoomCode !== roomCode) {
         socket.leave(prevRoomCode);
+        socketToRoom.delete(socket.id);
         const prevRoom = rooms.get(prevRoomCode);
         if (prevRoom) {
           const updates: Record<string, unknown> = {};
           if (prevRoom.host.socketId === socket.id) {
             prevRoom.host.connected = false;
             prevRoom.host.socketId = "";
+            prevRoom.lastActivity = Date.now();
             updates["host.connected"] = false;
             updates["host.socketId"] = null;
             if (prevRoom.guest.socketId) {
@@ -156,17 +172,18 @@ export function setupRoomHandlers(io: Server, socket: Socket): void {
           if (prevRoom.guest.socketId === socket.id) {
             prevRoom.guest.connected = false;
             prevRoom.guest.socketId = null;
+            prevRoom.lastActivity = Date.now();
             updates["guest.connected"] = false;
             updates["guest.socketId"] = null;
-            io.to(prevRoom.host.socketId).emit("duo:partner-disconnected", {
-              name: prevRoom.guest.name,
-            });
+            if (prevRoom.host.socketId) {
+              io.to(prevRoom.host.socketId).emit("duo:partner-disconnected", {
+                name: prevRoom.guest.name,
+              });
+            }
           }
           DuoSessionService.updateSession(prevRoomCode, { $set: updates }).catch(() => {});
         }
       }
-
-      socket.join(roomCode);
 
       let room = rooms.get(roomCode);
       if (!room) {
@@ -176,13 +193,13 @@ export function setupRoomHandlers(io: Server, socket: Socket): void {
             room = {
               host: {
                 name: dbSession.host.name || "",
-                socketId: dbSession.host.socketId || "",
-                connected: dbSession.host.connected || false,
+                socketId: "",
+                connected: false,
               },
               guest: {
                 name: dbSession.guest.name || null,
-                socketId: dbSession.guest.socketId || null,
-                connected: dbSession.guest.connected || false,
+                socketId: null,
+                connected: false,
               },
               currentSong: dbSession.currentSong,
               isPlaying: dbSession.isPlaying || false,
@@ -203,7 +220,7 @@ export function setupRoomHandlers(io: Server, socket: Socket): void {
               createdAt: dbSession.createdAt ? new Date(dbSession.createdAt).getTime() : Date.now(),
               lastActivity: Date.now(),
             };
-            rooms.set(roomCode, room);
+            setRoom(roomCode, room);
             debugLog(`[Duo] Loaded room ${roomCode} from database`);
           }
         } catch (dbErr) {
@@ -212,6 +229,10 @@ export function setupRoomHandlers(io: Server, socket: Socket): void {
       }
 
       if (!room) {
+        if (role === "guest") {
+          socket.emit("duo:error", { message: "Session not found or expired." });
+          return;
+        }
         room = {
           host: { name, socketId: socket.id, connected: true },
           guest: { name: null, socketId: null, connected: false },
@@ -229,13 +250,18 @@ export function setupRoomHandlers(io: Server, socket: Socket): void {
           createdAt: Date.now(),
           lastActivity: Date.now(),
         };
-        rooms.set(roomCode, room);
+        setRoom(roomCode, room);
         debugLog(`[Duo] 🆕 Room ${roomCode} created by "${name}"`);
       }
 
+      socket.join(roomCode);
+      socketToRoom.set(socket.id, roomCode);
       room.lastActivity = Date.now();
 
       if (role === "host") {
+        if (room.host.socketId && room.host.socketId !== socket.id) {
+          socketToRoom.delete(room.host.socketId);
+        }
         room.host = { name, socketId: socket.id, connected: true };
         try {
           await DuoSessionService.updateMemberConnection(roomCode, "host", {
@@ -258,7 +284,7 @@ export function setupRoomHandlers(io: Server, socket: Socket): void {
             room,
           });
           // Tell guest that host reconnected — direct emit to guest socket
-          const guestSocket = io.sockets.sockets.get(room.guest.socketId!);
+          const guestSocket = room.guest.socketId ? io.sockets.sockets.get(room.guest.socketId) : undefined;
           if (guestSocket) {
             guestSocket.emit("duo:partner-reconnected", {
               name,
@@ -276,6 +302,9 @@ export function setupRoomHandlers(io: Server, socket: Socket): void {
         // Send current room state to this socket
         socket.emit("duo:session-state", { room });
       } else {
+        if (room.guest.socketId && room.guest.socketId !== socket.id) {
+          socketToRoom.delete(room.guest.socketId);
+        }
         room.guest = { name, socketId: socket.id, connected: true };
         try {
           await DuoSessionService.updateMemberConnection(roomCode, "guest", {
@@ -604,34 +633,43 @@ export function setupRoomHandlers(io: Server, socket: Socket): void {
       }
 
       io.in(code).socketsLeave(code);
-      rooms.delete(code);
+      deleteRoom(code);
     }
   }));
 
   // ── Handle disconnect ──────────────────────────────────────────────
   socket.on("disconnect", async () => {
-    for (const [code, room] of rooms) {
-      let changed = false;
-      let hostDisconnected = false;
-      let guestDisconnected = false;
+    const code = findSocketRoom(socket.id);
+    socketToRoom.delete(socket.id);
+    if (!code) return;
 
-      if (room.host.socketId === socket.id) {
-        room.host.connected = false;
-        changed = true;
-        hostDisconnected = true;
-        if (room.guest.socketId) {
-          const guestSocket = io.sockets.sockets.get(room.guest.socketId);
-          if (guestSocket) {
-            guestSocket.emit("duo:partner-disconnected", {
-              name: room.host.name,
-            });
-          }
+    const room = rooms.get(code);
+    if (!room) return;
+
+    let changed = false;
+    let hostDisconnected = false;
+    let guestDisconnected = false;
+
+    if (room.host.socketId === socket.id) {
+      room.host.connected = false;
+      room.host.socketId = "";
+      changed = true;
+      hostDisconnected = true;
+      if (room.guest.socketId) {
+        const guestSocket = io.sockets.sockets.get(room.guest.socketId);
+        if (guestSocket) {
+          guestSocket.emit("duo:partner-disconnected", {
+            name: room.host.name,
+          });
         }
       }
-      if (room.guest.socketId === socket.id) {
-        room.guest.connected = false;
-        changed = true;
-        guestDisconnected = true;
+    }
+    if (room.guest.socketId === socket.id) {
+      room.guest.connected = false;
+      room.guest.socketId = null;
+      changed = true;
+      guestDisconnected = true;
+      if (room.host.socketId) {
         const hostSocket = io.sockets.sockets.get(room.host.socketId);
         if (hostSocket) {
           hostSocket.emit("duo:partner-disconnected", {
@@ -639,25 +677,28 @@ export function setupRoomHandlers(io: Server, socket: Socket): void {
           });
         }
       }
+    }
 
-      if (changed) {
-        debugLog(
-          `[Duo] 🔌 Socket ${socket.id} disconnected from room ${code}\n` +
-            `       └─ Host: ${room.host.name}(${room.host.connected ? "🟢" : "🔴"}) | Guest: ${room.guest.name || "—"}(${room.guest.connected ? "🟢" : "🔴"})`,
-        );
+    if (changed) {
+      room.lastActivity = Date.now();
+      debugLog(
+        `[Duo] 🔌 Socket ${socket.id} disconnected from room ${code}\n` +
+          `       └─ Host: ${room.host.name}(${room.host.connected ? "🟢" : "🔴"}) | Guest: ${room.guest.name || "—"}(${room.guest.connected ? "🟢" : "🔴"})`,
+      );
 
-        try {
-          const updateObj: any = {};
-          if (hostDisconnected) {
-            updateObj["host.connected"] = false;
-          }
-          if (guestDisconnected) {
-            updateObj["guest.connected"] = false;
-          }
-          await DuoSessionService.updateSession(code, { $set: updateObj });
-        } catch (err) {
-          console.error("[Duo] DB error on disconnect update:", err);
+      try {
+        const updateObj: any = {};
+        if (hostDisconnected) {
+          updateObj["host.connected"] = false;
+          updateObj["host.socketId"] = null;
         }
+        if (guestDisconnected) {
+          updateObj["guest.connected"] = false;
+          updateObj["guest.socketId"] = null;
+        }
+        await DuoSessionService.updateSession(code, { $set: updateObj });
+      } catch (err) {
+        console.error("[Duo] DB error on disconnect update:", err);
       }
     }
   });

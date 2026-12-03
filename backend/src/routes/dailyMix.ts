@@ -6,6 +6,7 @@ const router = Router();
 
 router.get("/", authMiddleware, async (req: AuthRequest, res: Response): Promise<void> => {
   try {
+    res.setHeader("Cache-Control", "private, no-store");
     const userId = req.userId || "guest";
     const forcedDate = req.query.date as string | undefined;
     const result = await getDailyMix(userId, forcedDate);

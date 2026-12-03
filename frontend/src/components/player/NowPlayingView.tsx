@@ -32,6 +32,7 @@ import {
   extractColor,
 } from "../../lib/helpers";
 import { FALLBACK_IMG } from "../../lib/constants";
+import { useShallow } from "zustand/react/shallow";
 import { useUIStore } from "../../store/uiStore";
 import { useOfflineStore } from "../../store/offlineStore";
 import { useDownloadStore } from "../../store/downloadStore";
@@ -150,7 +151,16 @@ export const NowPlayingView = ({
     sleepTimerSecondsLeft,
     sleepTimerEndOnTrack,
     setSleepTimer,
-  } = usePlayerStore();
+  } = usePlayerStore(
+    useShallow((s) => ({
+      autoplay: s.autoplay,
+      toggleAutoplay: s.toggleAutoplay,
+      sleepTimerActive: s.sleepTimerActive,
+      sleepTimerSecondsLeft: s.sleepTimerSecondsLeft,
+      sleepTimerEndOnTrack: s.sleepTimerEndOnTrack,
+      setSleepTimer: s.setSleepTimer,
+    })),
+  );
 
   const [showSleepTimerMenu, setShowSleepTimerMenu] = useState(false);
   const [showCustomInput, setShowCustomInput] = useState(false);

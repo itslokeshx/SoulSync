@@ -1,4 +1,5 @@
 import { useNavigate } from "react-router-dom";
+import { useShallow } from "zustand/react/shallow";
 import { useDuoStore } from "./duoStore";
 import { useAuthGate } from "../hooks/useAuthGate";
 import toast from "react-hot-toast";
@@ -38,7 +39,15 @@ interface DuoButtonProps {
 export function DuoButton({ variant = "auto" }: DuoButtonProps) {
   const navigate = useNavigate();
   const { active, partnerConnected, partnerName, setModalOpen, setPanelOpen } =
-    useDuoStore();
+    useDuoStore(
+      useShallow((s) => ({
+        active: s.active,
+        partnerConnected: s.partnerConnected,
+        partnerName: s.partnerName,
+        setModalOpen: s.setModalOpen,
+        setPanelOpen: s.setPanelOpen,
+      })),
+    );
   const { gate } = useAuthGate();
 
   if (active) {

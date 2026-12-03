@@ -7,6 +7,12 @@ const BACKEND_URL = (
 
 let socket: Socket | null = null;
 let socketInitPromise: Promise<Socket> | null = null;
+let socketDisposed = false;
+let managerListeners: {
+  onReconnectAttempt: (attempt: number) => void;
+  onReconnect: (attempt: number) => void;
+  onError: (err: Error) => void;
+} | null = null;
 
 // ── Callback bridge ────────────────────────────────────────────────
 // Instead of letting external code attach listeners to the socket
@@ -44,9 +50,13 @@ async function getOrCreateSocket(): Promise<Socket> {
   if (socket) return socket;
   if (socketInitPromise) return socketInitPromise;
 
+  socketDisposed = false;
   socketInitPromise = (async () => {
     const { io } = await import("socket.io-client");
     if (socket) return socket;
+    if (socketDisposed) {
+      throw new Error("Socket initialization cancelled");
+    }
 
     console.log("[DuoSocket] Creating socket →", BACKEND_URL);
     const created = io(BACKEND_URL, {
@@ -84,17 +94,20 @@ async function getOrCreateSocket(): Promise<Socket> {
       _duoCallback?.("connect_error", err);
     });
 
-    created.io.on("reconnect_attempt", (attempt) => {
+    const onReconnectAttempt = (attempt: number) => {
       console.log("[DuoSocket] 🔄 Reconnect attempt", attempt);
-    });
-
-    created.io.on("reconnect", (attempt) => {
+    };
+    const onReconnect = (attempt: number) => {
       console.log("[DuoSocket] ✅ Reconnected after", attempt, "attempts");
-    });
-
-    created.io.on("error", (err) => {
+    };
+    const onError = (err: Error) => {
       console.warn("[DuoSocket] ❌ Manager error:", err.message);
-    });
+    };
+    managerListeners = { onReconnectAttempt, onReconnect, onError };
+
+    created.io.on("reconnect_attempt", onReconnectAttempt);
+    created.io.on("reconnect", onReconnect);
+    created.io.on("error", onError);
 
     for (const ev of DUO_EVENTS) {
       created.on(ev, (data: any) => {
@@ -155,7 +168,14 @@ export async function waitForConnection(timeoutMs = 15_000): Promise<Socket> {
  * ONLY call when the session is intentionally ended.
  */
 export function disconnectSocket(): void {
+  socketDisposed = true;
   if (socket) {
+    if (managerListeners) {
+      socket.io.off("reconnect_attempt", managerListeners.onReconnectAttempt);
+      socket.io.off("reconnect", managerListeners.onReconnect);
+      socket.io.off("error", managerListeners.onError);
+      managerListeners = null;
+    }
     socket.removeAllListeners();
     socket.disconnect();
     socket = null;

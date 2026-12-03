@@ -27,18 +27,23 @@ export const AlbumPage = () => {
 
   useEffect(() => {
     if (!albumId) return;
+    const controller = new AbortController();
     setLoading(true);
     setAlbum(null);
-    fetchAlbum(albumId)
+    fetchAlbum(albumId, controller.signal)
       .then((data) => {
+        if (controller.signal.aborted) return;
         setAlbum(data);
         if (data) {
           const img = bestImg(data.image);
-          if (img) extractColor(img).then((c) => c && setBgColor(c));
+          if (img) extractColor(img).then((c) => !controller.signal.aborted && c && setBgColor(c));
         }
       })
       .catch(() => {})
-      .finally(() => setLoading(false));
+      .finally(() => {
+        if (!controller.signal.aborted) setLoading(false);
+      });
+    return () => controller.abort();
   }, [albumId]);
 
   const rawSongs = album?.songs || [];

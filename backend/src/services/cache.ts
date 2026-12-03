@@ -1,5 +1,7 @@
 import { redisGet, redisSet, redisDel } from "./redis.js";
 
+const inFlightRequests = new Map<string, Promise<unknown>>();
+
 export const cache = {
   get: async <T>(key: string): Promise<T | null> => {
     try {
@@ -31,5 +33,44 @@ export const cache = {
     } catch (err) {
       console.error(`[Cache] Del error for key "${key}":`, err);
     }
-  }
+  },
+
+  /**
+   * Deduplicates concurrent identical async operations in-flight.
+   * Multiple simultaneous callers share the same promise so only one upstream/DB call executes.
+   */
+  singleFlight: async <T>(key: string, loader: () => Promise<T>): Promise<T> => {
+    const existing = inFlightRequests.get(key) as Promise<T> | undefined;
+    if (existing) return existing;
+
+    const promise = loader().finally(() => {
+      inFlightRequests.delete(key);
+    });
+    inFlightRequests.set(key, promise);
+    return promise;
+  },
+
+  /**
+   * Cache-aside read with in-flight single-flight protection and graceful Redis fallback.
+   */
+  getOrSet: async <T>(
+    key: string,
+    ttlSeconds: number,
+    loader: () => Promise<T>,
+    shouldCache: (val: T) => boolean = (v) => v !== null && v !== undefined,
+  ): Promise<T> => {
+    const hit = await cache.get<T>(key);
+    if (hit !== null) return hit;
+
+    return cache.singleFlight(key, async () => {
+      const secondCheck = await cache.get<T>(key);
+      if (secondCheck !== null) return secondCheck;
+
+      const fresh = await loader();
+      if (shouldCache(fresh)) {
+        cache.set(key, fresh, ttlSeconds).catch(() => {});
+      }
+      return fresh;
+    });
+  },
 };

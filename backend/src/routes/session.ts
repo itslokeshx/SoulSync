@@ -69,10 +69,11 @@ router.post("/join", softAuth, async (req: SoftAuthRequest, res: Response): Prom
 // GET /api/session/:code
 router.get("/:code", softAuth, async (req: SoftAuthRequest, res: Response): Promise<void> => {
   try {
+    res.setHeader("Cache-Control", "private, no-store");
     const code = req.params.code as string;
     const session = await DuoSession.findOne({
       code: code.toUpperCase(),
-    });
+    }).lean();
     if (!session) {
       res.status(404).json({ error: "Session not found" });
       return;

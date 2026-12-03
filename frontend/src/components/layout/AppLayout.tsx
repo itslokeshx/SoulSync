@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback, useMemo } from "react";
+import { useState, useEffect, useCallback, useMemo, lazy, Suspense } from "react";
 import { Outlet, useNavigate, useLocation } from "react-router-dom";
 import { AnimatePresence } from "framer-motion";
 import { Search, Music2, ChevronLeft, WifiOff, Download, Sparkles, X } from "lucide-react";
@@ -10,13 +10,26 @@ import { useQueueStore } from "../../store/queueStore";
 import { useUIStore } from "../../store/uiStore";
 import { Sidebar } from "./Sidebar";
 import { MobileNav } from "./MobileNav";
-import { PlayerBar, NowPlayingView, QueuePanel } from "../player";
+import { PlayerBar } from "../player/PlayerBar";
 import { AuthGateModal } from "../ui/AuthGateModal";
 import { ContextMenu } from "../ui/ContextMenu";
-import { AIPlaylistModal } from "../ui/AIPlaylistModal";
-import { AnnouncementModal } from "../ui/AnnouncementModal";
-import { AnnouncementPanel } from "../ui/AnnouncementPanel";
 import { ErrorBoundary } from "../ErrorBoundary";
+
+const NowPlayingView = lazy(() =>
+  import("../player/NowPlayingView").then((m) => ({ default: m.NowPlayingView })),
+);
+const QueuePanel = lazy(() =>
+  import("../player/QueuePanel").then((m) => ({ default: m.QueuePanel })),
+);
+const AIPlaylistModal = lazy(() =>
+  import("../ui/AIPlaylistModal").then((m) => ({ default: m.AIPlaylistModal })),
+);
+const AnnouncementModal = lazy(() =>
+  import("../ui/AnnouncementModal").then((m) => ({ default: m.AnnouncementModal })),
+);
+const AnnouncementPanel = lazy(() =>
+  import("../ui/AnnouncementPanel").then((m) => ({ default: m.AnnouncementPanel })),
+);
 import { AppContext } from "../../context/AppContext";
 import { useAuthGate } from "../../hooks/useAuthGate";
 import { useLikedSongs } from "../../hooks";
@@ -303,10 +316,11 @@ export function AppLayout() {
   const next = useQueueStore((s) => s.next);
   const prev = useQueueStore((s) => s.prev);
   const setQueue = useQueueStore((s) => s.setQueue);
-  const addLast = useQueueStore((s) => s.addLast);
+  const addBatch = useQueueStore((s) => s.addBatch);
 
   const [likedSongs, toggleLike, setAllLiked] = useLikedSongs(isAuthenticated);
   const sidebarCollapsed = useUIStore((s) => s.sidebarCollapsed);
+  const aiPlaylistOpen = useUIStore((s) => s.aiPlaylistOpen);
 
   // Dynamic bg color from current song
   useEffect(() => {
@@ -398,7 +412,7 @@ export function AppLayout() {
               pause();
               return;
             }
-            normalized.forEach((s) => addLast(s));
+            addBatch(normalized);
             const nextSong = useQueueStore.getState().next(repeatMode);
             if (nextSong) {
               playSong(nextSong);
@@ -414,7 +428,7 @@ export function AppLayout() {
         pause();
       }
     }
-  }, [next, repeatMode, playSong, addLast, pause]);
+  }, [next, repeatMode, playSong, addBatch, pause]);
 
   const handlePrev = useCallback(() => {
     const p = prev();
@@ -525,7 +539,7 @@ export function AppLayout() {
           <main
             className={`flex-1 overflow-y-auto ${!isSearchPage ? "px-4 md:px-8 pb-48 md:pb-24" : ""}`}
           >
-            <ErrorBoundary scope="route" resetKey={location.pathname}>
+            <ErrorBoundary scope="route" resetKey={`${location.pathname}${location.search}`}>
               <Outlet />
             </ErrorBoundary>
           </main>
@@ -574,7 +588,9 @@ export function AppLayout() {
 
         {/* Overlays & Player */}
         {queueOpen && currentSong && (
-          <QueuePanelContainer onClose={() => setQueueOpen(false)} />
+          <Suspense fallback={null}>
+            <QueuePanelContainer onClose={() => setQueueOpen(false)} />
+          </Suspense>
         )}
 
         <PlayerBarContainer
@@ -589,23 +605,31 @@ export function AppLayout() {
 
         <AnimatePresence>
           {currentSong && npOpen && (
-            <NowPlayingContainer
-              isOpen={npOpen}
-              onOpen={() => setNpOpen(true)}
-              onClose={() => setNpOpen(false)}
-              likedSongs={likedSongs}
-              onLike={handleLike}
-              onPrev={handlePrev}
-              onNext={handleNext}
-            />
+            <Suspense fallback={null}>
+              <NowPlayingContainer
+                isOpen={npOpen}
+                onOpen={() => setNpOpen(true)}
+                onClose={() => setNpOpen(false)}
+                likedSongs={likedSongs}
+                onLike={handleLike}
+                onPrev={handlePrev}
+                onNext={handleNext}
+              />
+            </Suspense>
           )}
         </AnimatePresence>
 
         <MobileNav />
         <ContextMenu />
-        <AIPlaylistModal />
-        <AnnouncementModal />
-        <AnnouncementPanel />
+        {aiPlaylistOpen && (
+          <Suspense fallback={null}>
+            <AIPlaylistModal />
+          </Suspense>
+        )}
+        <Suspense fallback={null}>
+          <AnnouncementModal />
+          <AnnouncementPanel />
+        </Suspense>
       </div>
     </AppContext.Provider>
   );

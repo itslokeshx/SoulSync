@@ -166,7 +166,8 @@ export const FeedbackService = {
 
     // Search filter across message, reply, or user details
     if (filterOptions.search && filterOptions.search.trim()) {
-      const searchRegex = new RegExp(filterOptions.search.trim(), "i");
+      const escaped = filterOptions.search.trim().replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const searchRegex = new RegExp(escaped, "i");
       query.$or = [
         { message: searchRegex },
         { reply: searchRegex },
@@ -184,6 +185,7 @@ export const FeedbackService = {
 
     let items = await Feedback.find(query)
       .sort(sortObj)
+      .limit(200)
       .populate("userId", "name email username")
       .lean();
 
@@ -288,6 +290,7 @@ export const FeedbackService = {
 
   async getUserFeedbackHistory(userId: string) {
     return Feedback.find({ userId: new mongoose.Types.ObjectId(userId) })
+      .select("-auditLogs")
       .sort({ createdAt: -1 })
       .lean();
   },

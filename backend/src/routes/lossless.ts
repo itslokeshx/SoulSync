@@ -15,6 +15,7 @@ router.get("/stream", async (req: Request, res: Response): Promise<void> => {
   try {
     const result = await resolveLosslessSource(title, artist);
     if (result && result.streamUrl) {
+      res.setHeader("Cache-Control", "public, max-age=300");
       res.json({
         success: true,
         streamUrl: result.streamUrl,

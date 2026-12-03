@@ -353,59 +353,42 @@ export async function predictNextTracks(
 
   console.log(`[UpNext] Building queue for: "${seedSong.name}" by ${seedSong.primaryArtists} | lang=${seedLang}`);
 
-  // ════════════════════════════════════════════════════════════════
-  // TIER 0: Co-occurrence data (songs this user played together)
-  // Real behavioral transition data — highest trust signal.
-  // ════════════════════════════════════════════════════════════════
-  try {
-    const coOccurrences = await SongCooccurrence.find({ songIdA: currentSongId })
+  // Run independent Tiers 0-3 concurrently instead of sequentially
+  const [tier0Res, tier1Res, tier2Res, tier3Res] = await Promise.allSettled([
+    // TIER 0: Co-occurrence data
+    SongCooccurrence.find({ songIdA: currentSongId })
+      .select("songIdB")
       .sort({ decayedScore: -1 })
       .limit(30)
-      .lean();
+      .lean()
+      .then((coOccurrences) =>
+        coOccurrences.length > 0
+          ? fetchSongsByIds(coOccurrences.map((c) => c.songIdB))
+          : [],
+      ),
+    // TIER 1: Current album tracks
+    seedAlbum ? searchSongs(`${seedAlbum}`, 30) : Promise.resolve([]),
+    // TIER 2: Current artist's discography (concurrent across top 2 seed artists)
+    Promise.allSettled(
+      seedArtists.slice(0, 2).map((artist) => searchSongs(`${artist}`, 30)),
+    ),
+    // TIER 3: JioSaavn vector suggestions for current song
+    getSuggestions(currentSongId, 40),
+  ]);
 
-    if (coOccurrences.length > 0) {
-      const coSongs = await fetchSongsByIds(coOccurrences.map((c) => c.songIdB));
-      for (const song of coSongs) {
-        addCandidate(song, 0);
-      }
+  if (tier0Res.status === "fulfilled") {
+    addBatch(tier0Res.value, 0);
+  }
+  if (tier1Res.status === "fulfilled" && tier1Res.value.length > 0) {
+    addBatch(tier1Res.value, 1);
+  }
+  if (tier2Res.status === "fulfilled") {
+    for (const r of tier2Res.value) {
+      if (r.status === "fulfilled") addBatch(r.value, 2);
     }
-    console.log(`[UpNext] Tier 0 (co-occurrence): ${coOccurrences.length} records`);
-  } catch {}
-
-  // ════════════════════════════════════════════════════════════════
-  // TIER 1: Current album tracks
-  // Album listening is the strongest natural continuation.
-  // ════════════════════════════════════════════════════════════════
-  if (seedAlbum) {
-    try {
-      const albumSongs = await searchSongs(`${seedAlbum}`, 30);
-      addBatch(albumSongs, 1);
-      console.log(`[UpNext] Tier 1 (album): ${albumSongs.length} songs fetched`);
-    } catch {}
   }
-
-  // ════════════════════════════════════════════════════════════════
-  // TIER 2: Current artist's discography
-  // ════════════════════════════════════════════════════════════════
-  for (const artist of seedArtists.slice(0, 2)) {
-    try {
-      const artistSongs = await searchSongs(`${artist}`, 30);
-      addBatch(artistSongs, 2);
-    } catch {}
-  }
-  console.log(`[UpNext] Tier 2 (artist): added from ${seedArtists.slice(0, 2).join(", ")}`);
-
-  // ════════════════════════════════════════════════════════════════
-  // TIER 3: JioSaavn vector suggestions for current song
-  // Best external signal when available. Wrapped in try/catch because
-  // this API fails frequently. Failure does NOT trigger cold-start.
-  // ════════════════════════════════════════════════════════════════
-  try {
-    const suggestions = await getSuggestions(currentSongId, 40);
-    addBatch(suggestions, 3);
-    console.log(`[UpNext] Tier 3 (suggestions): ${suggestions.length} received`);
-  } catch {
-    console.warn(`[UpNext] Tier 3 (suggestions): API failed — continuing without`);
+  if (tier3Res.status === "fulfilled") {
+    addBatch(tier3Res.value, 3);
   }
 
   // ════════════════════════════════════════════════════════════════

@@ -14,6 +14,7 @@ import {
   Check,
   Share2,
 } from "lucide-react";
+import { useShallow } from "zustand/react/shallow";
 import { useUIStore } from "../../store/uiStore";
 import { useApp } from "../../context/AppContext";
 import { getArtists } from "../../lib/helpers";
@@ -24,7 +25,12 @@ import * as api from "../../api/backend";
 import toast from "react-hot-toast";
 
 export function ContextMenu() {
-  const { contextMenu, hideContextMenu } = useUIStore();
+  const { contextMenu, hideContextMenu } = useUIStore(
+    useShallow((s) => ({
+      contextMenu: s.contextMenu,
+      hideContextMenu: s.hideContextMenu,
+    })),
+  );
   const { playSong, handleLike, likedSongs, addToQueue, playNext } = useApp();
   const { gate } = useAuthGate();
   const navigate = useNavigate();

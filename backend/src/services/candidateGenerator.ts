@@ -36,10 +36,18 @@ export async function generateCandidatePool(
     (tasteProfile?.artists || []).map((a) => a.artistName.toLowerCase())
   );
 
+  const topFiveArtists = (tasteProfile?.artists || []).slice(0, 5);
+  const relatedArtistsBySeed = new Map<string, string[]>();
   const relatedArtists = new Set<string>();
-  for (const a of (tasteProfile?.artists || []).slice(0, 5)) {
-    const rels = await getRelatedArtists(a.artistName, 3);
-    rels.forEach((r) => relatedArtists.add(r.toLowerCase()));
+  if (topFiveArtists.length > 0) {
+    const relatedLists = await Promise.all(
+      topFiveArtists.map((a) => getRelatedArtists(a.artistName, 3).catch(() => [] as string[])),
+    );
+    topFiveArtists.forEach((a, idx) => {
+      const rels = relatedLists[idx] || [];
+      relatedArtistsBySeed.set(a.artistName, rels);
+      for (const r of rels) relatedArtists.add(r.toLowerCase());
+    });
   }
 
   const sessionArtist = sessionState?.dominantArtists?.[0] || tasteProfile?.artists?.[0]?.artistName || "";
@@ -87,10 +95,10 @@ export async function generateCandidatePool(
       }
     }
 
-    // Source 2: Related Artists Network Graph (40 candidates)
+    // Source 2: Related Artists Network Graph (40 candidates — reuses pre-fetched related lists)
     const relatedQueries: string[] = [];
     for (const a of topArtists.slice(0, 5)) {
-      const related = await getRelatedArtists(a.artistName, 3);
+      const related = relatedArtistsBySeed.get(a.artistName) || [];
       for (const rel of related) {
         relatedQueries.push(`${rel}${langSuffix}`);
       }

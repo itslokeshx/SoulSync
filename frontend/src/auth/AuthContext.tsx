@@ -4,6 +4,7 @@ import React, {
   useState,
   useEffect,
   useCallback,
+  useMemo,
 } from "react";
 import { GoogleOAuthProvider } from "@react-oauth/google";
 import { User } from "../types/user";
@@ -120,16 +121,19 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
   const updateUser = useCallback((u: User) => setUser(u), []);
 
-  const value: AuthContextType = {
-    user,
-    isLoading,
-    isAuthenticated: !!user,
-    login,
-    loginWithCredentials,
-    loginAfterRegister,
-    logout,
-    updateUser,
-  };
+  const value: AuthContextType = useMemo(
+    () => ({
+      user,
+      isLoading,
+      isAuthenticated: !!user,
+      login,
+      loginWithCredentials,
+      loginAfterRegister,
+      logout,
+      updateUser,
+    }),
+    [user, isLoading, login, loginWithCredentials, loginAfterRegister, logout, updateUser],
+  );
 
   const clientId = import.meta.env.VITE_GOOGLE_CLIENT_ID || "";
 

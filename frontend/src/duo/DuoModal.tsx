@@ -1,5 +1,6 @@
 import { useState, useEffect } from "react";
 import { X, Copy, Check } from "lucide-react";
+import { useShallow } from "zustand/react/shallow";
 import { useDuoStore } from "./duoStore";
 import { analytics } from "../services/analytics";
 
@@ -9,7 +10,13 @@ interface DuoModalProps {
 }
 
 export function DuoModal({ onCreate, onJoin }: DuoModalProps) {
-  const { modalOpen, setModalOpen, partnerConnected } = useDuoStore();
+  const { modalOpen, setModalOpen, partnerConnected } = useDuoStore(
+    useShallow((s) => ({
+      modalOpen: s.modalOpen,
+      setModalOpen: s.setModalOpen,
+      partnerConnected: s.partnerConnected,
+    })),
+  );
   const [tab, setTab] = useState<"create" | "join">("create");
   const [name, setName] = useState("");
   const [code, setCode] = useState("");
