@@ -1,12 +1,9 @@
 import axios from "axios";
 import { Song, Album, Artist } from "../types/song";
+import { BACKEND_URL } from "./backend";
 
 // Route all catalog calls through our backend proxy so external mirror outages
 // never break browser clients.
-const BACKEND_URL = (
-  import.meta.env.VITE_BACKEND_URL || "http://localhost:4000"
-).replace(/\/$/, "");
-
 const client = axios.create({
   baseURL: `${BACKEND_URL}/api/search`,
   timeout: 10000,

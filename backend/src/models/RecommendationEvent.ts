@@ -81,7 +81,7 @@ const RecommendationEventSchema = new Schema<IRecommendationEvent>(
     dayOfWeek: { type: Number, default: 0 },
     sessionId: { type: String, default: "", index: true },
     contextLanguage: { type: String, default: "" },
-    timestamp: { type: Date, default: Date.now, index: true },
+    timestamp: { type: Date, default: Date.now },
   },
   { timestamps: false },
 );

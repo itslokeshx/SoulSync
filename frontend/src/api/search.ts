@@ -1,9 +1,6 @@
 import axios from "axios";
 import { Song, Album, Artist } from "../types/song";
-
-const BACKEND_URL = (
-  import.meta.env.VITE_BACKEND_URL || "http://localhost:4000"
-).replace(/\/$/, "");
+import { BACKEND_URL } from "./backend";
 
 const client = axios.create({
   baseURL: `${BACKEND_URL}/api/search`,

@@ -1,15 +1,32 @@
 import { App } from "@capacitor/app";
+import { Capacitor } from "@capacitor/core";
+import { CapacitorUpdater } from "@capgo/capacitor-updater";
+import packageJson from "../../package.json";
 
 const VERSION_URL = "https://raw.githubusercontent.com/itslokeshx/SoulSync/main/version.json";
 
 
 export const getCurrentVersion = async () => {
+    if (Capacitor.isNativePlatform()) {
+        try {
+            const { bundle, native } = await CapacitorUpdater.current();
+            if (
+                bundle?.version &&
+                !["builtin", "unknown"].includes(bundle.version.toLowerCase())
+            ) {
+                return bundle.version;
+            }
+            if (native) return native;
+        } catch {
+            // Fall through to App.getInfo()
+        }
+    }
     try {
         const info = await App.getInfo();
         return info.version;
     } catch {
         // Fallback for web or dev environment where App.getInfo() might throw
-        return "1.0.0";
+        return packageJson.version || "1.0.0";
     }
 };
 

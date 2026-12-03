@@ -15,8 +15,6 @@ import {
   markWhatsNewVersionSeen,
 } from "../api/backend";
 
-const API = (import.meta.env.VITE_BACKEND_URL || "").replace(/\/$/, "");
-
 let lastFetchTime = 0;
 const CACHE_DURATION = 60000; // 60 seconds
 let consecutiveFailures = 0;

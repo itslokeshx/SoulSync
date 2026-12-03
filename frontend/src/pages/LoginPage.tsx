@@ -248,13 +248,9 @@ export default function LoginPage() {
   const handleNativeGoogle = async () => {
     setGoogleLoading(true);
     try {
-      const backendUrl = (
-        import.meta.env.VITE_BACKEND_URL ||
-        "https://soulsync-backend-a5fs.onrender.com"
-      ).replace(/\/$/, "");
       const { Browser } = await import("@capacitor/browser");
       await Browser.open({
-        url: `${backendUrl}/api/auth/google/native`,
+        url: `${api.BACKEND_URL}/api/auth/google/native`,
         windowName: "_system",
       });
     } catch {

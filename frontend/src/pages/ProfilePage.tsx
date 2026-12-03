@@ -28,7 +28,6 @@ import { onImgErr } from "../lib/helpers";
 import { isNative } from "../utils/platform";
 import { useApkDownloadUrl } from "../hooks/useApkDownloadUrl";
 import toast from "react-hot-toast";
-import SoulSyncWrapped from "../components/profile/SoulSyncWrapped";
 import { FeedbackModal } from "../components/ui/FeedbackModal";
 import { FeedbackHistoryModal } from "../components/ui/FeedbackHistoryModal";
 import { useAnnouncements } from "../hooks/useAnnouncements";
@@ -480,9 +479,6 @@ export default function ProfilePage() {
           </div>
         )}
       </div>
-
-      {/* SoulSync Wrapped (Dynamic, premium story-teller and dashboard widget) */}
-      <SoulSyncWrapped stats={stats} user={user} loading={loading} />
 
       {/* Preferences Section */}
       <div className="mb-8">

@@ -13,6 +13,7 @@
   "scripts": {
     "dev": "vite",
     "build": "node scripts/check-fetch.js && tsc -b && vite build",
+    "build:ota": "npm run build && rm -f dist.zip && cd dist && zip -r ../dist.zip .",
     "preview": "vite preview",
     "typecheck": "node scripts/check-fetch.js && tsc --noEmit",
     "lint": "eslint . --ext ts,tsx --report-unused-disable-directives --max-warnings 0",
@@ -38,6 +39,7 @@
     "@capacitor/preferences": "^8.0.1",
     "@capacitor/splash-screen": "^8.0.1",
     "@capacitor/status-bar": "^8.0.1",
+    "@capgo/capacitor-updater": "^8.54.2",
     "@react-oauth/google": "^0.12.1",
     "@tanstack/react-query": "^5.62.0",
     "@vercel/analytics": "^2.0.1",

@@ -1,10 +1,7 @@
 import { useState, useEffect, useRef, useCallback } from "react";
 import axios from "axios";
 import { useDebounce } from "use-debounce";
-
-// In production, use VITE_BACKEND_URL (absolute) so requests reach the backend.
-// Locally, fall back to "" so Vite's dev proxy handles /api → localhost:4000.
-const API = (import.meta.env.VITE_BACKEND_URL || "").replace(/\/$/, "");
+import { BACKEND_URL as API } from "../api/backend";
 
 export interface SmartSearchResult {
   songs: any[];

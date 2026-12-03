@@ -1,4 +1,11 @@
 import { CapacitorConfig } from "@capacitor/cli";
+import type {} from "@capgo/capacitor-updater";
+
+const BACKEND_URL = (
+  process.env.VITE_BACKEND_URL ||
+  process.env.VITE_API_URL ||
+  "https://soulsync-backend-a5fs.onrender.com"
+).replace(/\/+$/, "");
 
 const config: CapacitorConfig = {
   appId: "com.soulsync.app",
@@ -40,6 +47,13 @@ const config: CapacitorConfig = {
 
     Preferences: {
       group: "SoulSyncPreferences",
+    },
+
+    CapacitorUpdater: {
+      autoUpdate: true,
+      updateUrl: `${BACKEND_URL}/api/app/update`,
+      statsUrl: "",
+      appReadyTimeout: 10000,
     },
   },
 };

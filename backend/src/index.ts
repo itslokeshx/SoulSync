@@ -23,6 +23,7 @@ import feedbackRoutes from "./routes/feedback.js";
 import adminRoutes from "./routes/admin.js";
 import dailyMixRoutes from "./routes/dailyMix.js";
 import losslessRoutes from "./routes/lossless.js";
+import appUpdateRoutes from "./routes/appUpdate.js";
 import { rateLimiter } from "./middleware/rateLimiter.js";
 import { enhancedSearch } from "./services/searchEnhancer.js";
 import { getProviderHealth } from "./services/jiosaavn.js";
@@ -116,6 +117,7 @@ app.use("/api/feedback", feedbackRoutes);
 app.use("/api/admin", adminRoutes);
 app.use("/api/daily-mix", dailyMixRoutes);
 app.use("/api/lossless", losslessRoutes);
+app.use("/api/app", appUpdateRoutes);
 
 // Health check
 app.get("/health", (_req, res) => {

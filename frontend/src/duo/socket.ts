@@ -1,10 +1,8 @@
 import { io, Socket } from "socket.io-client";
-import { getNativeToken } from "../api/backend";
+import { BACKEND_URL as API_BACKEND_URL, getNativeToken } from "../api/backend";
 
 const BACKEND_URL = (
-  import.meta.env.VITE_DUO_BACKEND ||
-  import.meta.env.VITE_BACKEND_URL ||
-  "http://localhost:4000"
+  import.meta.env.VITE_DUO_BACKEND || API_BACKEND_URL
 ).replace(/\/$/, "");
 
 let socket: Socket | null = null;

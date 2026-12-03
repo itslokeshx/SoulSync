@@ -8,7 +8,6 @@ import {
   Headphones,
   Users,
   Download,
-  BarChart3,
   Sparkles,
   Search,
   Share2,
@@ -61,11 +60,6 @@ const FEATURES = [
     desc: "Download songs for offline listening — with cover art and song info preserved, just like a real music file.",
   },
   {
-    icon: BarChart3,
-    title: "SoulSync Wrapped",
-    desc: "Your personal year in review — top songs, favourite artists, total hours, and more.",
-  },
-  {
     icon: ListMusic,
     title: "Playlists",
     desc: "Create and organize playlists, reorder songs by drag, and share them publicly.",
@@ -99,7 +93,7 @@ const PRIVACY_ITEMS = [
   },
   {
     q: "Why is it collected?",
-    a: "Listening history and preferences power your personalized feed, Wrapped stats, and recommendations. Your library is synced so it's available across devices.",
+    a: "Listening history and preferences power your personalized feed and recommendations. Your library is synced so it's available across devices.",
   },
   {
     q: "Is my data sold or shared?",

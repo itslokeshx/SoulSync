@@ -21,7 +21,13 @@ export const UpdatePopup = ({ data, onUpdate, onClose }: Props) => {
                 <div className="mb-6">
                     <p className="text-xs font-bold text-white/40 uppercase tracking-widest mb-2">What's new</p>
                     <ul className="text-[14px] text-white/80 space-y-1.5 list-disc pl-4">
-                        {data.changelog?.map((c: string, i: number) => (
+                        {(Array.isArray(data.changelog)
+                            ? data.changelog
+                            : String(data.changelog || "")
+                                  .split("\n")
+                                  .map((line: string) => line.replace(/^[•\-*]\s*/, "").trim())
+                                  .filter(Boolean)
+                        ).map((c: string, i: number) => (
                             <li key={i}>{c}</li>
                         ))}
                     </ul>

@@ -11,7 +11,14 @@ import { initCapacitor } from "./capacitor";
 import { isNative } from "./utils/platform";
 import { saveNativeToken } from "./api/backend";
 import { Capacitor } from "@capacitor/core";
+import { CapacitorUpdater } from "@capgo/capacitor-updater";
 import { NetworkProvider } from "./providers/NetworkProvider";
+
+if (Capacitor.isNativePlatform()) {
+  CapacitorUpdater.notifyAppReady().catch((err) => {
+    console.error("[OTA] notifyAppReady failed:", err);
+  });
+}
 
 // @ts-ignore
 if (import.meta.env.VITE_PREVIEW_OFFLINE === "true") {
