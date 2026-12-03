@@ -25,6 +25,33 @@ async function fixGoogleIdIndex(): Promise<void> {
   }
 }
 
+/**
+ * Remove the legacy 90-day TTL index on listeninghistories.playedAt so users'
+ * full listening history, Profile stats, and 2026 Wrapped data are preserved.
+ */
+async function fixListeningHistoryTTLIndex(): Promise<void> {
+  try {
+    const col = mongoose.connection.collection("listeninghistories");
+    const indexes = await col.indexes();
+    const ttlIdx = indexes.find(
+      (idx) =>
+        idx.name === "playedAt_1" &&
+        typeof idx.expireAfterSeconds === "number",
+    );
+    if (ttlIdx) {
+      await col.dropIndex("playedAt_1");
+      console.log(
+        "[MongoDB] Dropped legacy 90-day TTL index on listeninghistories.playedAt",
+      );
+    }
+  } catch (err) {
+    console.warn(
+      "[MongoDB] fixListeningHistoryTTLIndex skipped:",
+      (err as Error).message,
+    );
+  }
+}
+
 let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
 
 export function stopMongoReconnect(): void {
@@ -54,7 +81,7 @@ export async function connectMongoDB(attempt = 0): Promise<void> {
       socketTimeoutMS: 20000,
     });
     console.log("[MongoDB] Connected successfully");
-    await fixGoogleIdIndex();
+    await Promise.all([fixGoogleIdIndex(), fixListeningHistoryTTLIndex()]);
   } catch (err) {
     console.error("[MongoDB] Connection error:", err);
     const delayMs = Math.min(5000 * Math.pow(2, Math.min(attempt, 3)), 30000);

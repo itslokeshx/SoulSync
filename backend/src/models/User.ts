@@ -61,6 +61,7 @@ export interface IUser extends Document {
   likedSongs: ISongEmbed[];
   followedArtists: IFollowedArtistEmbed[];
   totalListeningTime: number;
+  totalSongsPlayed: number;
   onboardingComplete: boolean;
   seenAnnouncements: {
     announcementId: string;
@@ -110,6 +111,7 @@ const UserSchema = new Schema<IUser>(
     likedSongs: { type: [SongEmbedSchema], default: [] },
     followedArtists: { type: [FollowedArtistEmbedSchema], default: [] },
     totalListeningTime: { type: Number, default: 0 },
+    totalSongsPlayed: { type: Number, default: 0 },
     onboardingComplete: { type: Boolean, default: false },
     seenAnnouncements: {
       type: [

@@ -48,7 +48,7 @@ const ListeningHistorySchema = new Schema<IListeningHistory>({
 });
 
 ListeningHistorySchema.index({ userId: 1, playedAt: -1 });
-ListeningHistorySchema.index({ playedAt: 1 }, { expireAfterSeconds: 7776000 }); // 90 days TTL
+ListeningHistorySchema.index({ playedAt: 1 }); // Retained permanently (never auto-expire Wrapped/profile history)
 
 export const ListeningHistory = mongoose.model<IListeningHistory>(
   "ListeningHistory",

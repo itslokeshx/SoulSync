@@ -8,7 +8,12 @@ import { softAuth, SoftAuthRequest } from "../middleware/softAuth.js";
 import { redisDel } from "../services/redis.js";
 import { maybeRecomputeTaste, recordCooccurrence } from "../services/recommendationEngine.js";
 import { recordRecommendationEvent } from "../services/eventPipeline.js";
-import { getWrapped2026, WRAPPED_2026_CACHE_PREFIX } from "../services/wrappedService.js";
+import {
+  getWrapped2026,
+  reconcileTracksPlayedCount,
+  recoverStatsFromEventsAndTaste,
+  WRAPPED_2026_CACHE_PREFIX,
+} from "../services/wrappedService.js";
 
 const router = Router();
 
@@ -140,12 +145,13 @@ router.post(
         contextLanguage: typeof language === "string" ? language : "",
       }).catch(() => {});
 
-      // Update total listening time
-      if (cleanDuration) {
-        await User.findByIdAndUpdate(req.userId, {
-          $inc: { totalListeningTime: cleanDuration },
-        });
-      }
+      // Update persistent cumulative stats (listening time + songs played)
+      await User.findByIdAndUpdate(req.userId, {
+        $inc: {
+          totalSongsPlayed: 1,
+          ...(cleanDuration > 0 ? { totalListeningTime: cleanDuration } : {}),
+        },
+      });
 
       // Invalidate dashboard & wrapped caches so stats stay fresh
       await Promise.allSettled([
@@ -471,7 +477,7 @@ router.get(
 
       const [user, totalPlayed, aggFacet] = await Promise.all([
         User.findById(req.userId)
-          .select("totalListeningTime likedSongs")
+          .select("totalListeningTime totalSongsPlayed likedSongs")
           .lean(),
         ListeningHistory.countDocuments({
           userId: req.userId,
@@ -481,6 +487,14 @@ router.get(
               { $match: { userId: userObjId } },
               {
                 $facet: {
+                  summary: [
+                    {
+                      $group: {
+                        _id: null,
+                        totalSeconds: { $sum: { $ifNull: ["$duration", 0] } },
+                      },
+                    },
+                  ],
                   topArtists: [
                     {
                       $group: {
@@ -521,13 +535,48 @@ router.get(
       ]);
 
       const facets = aggFacet[0] || {};
-      const topArtists = user ? facets.topArtists || [] : [];
-      const topSongs = user ? facets.topSongs || [] : [];
-      const languageBreakdown = user ? facets.languageBreakdown || [] : [];
+      const historySeconds = Number(facets.summary?.[0]?.totalSeconds || 0);
+      const profileSeconds = Number(user?.totalListeningTime || 0);
+      const storedSongsPlayed = Number((user as any)?.totalSongsPlayed || 0);
+
+      // Reconcile historical plays from RecommendationEvent + UserTasteProfile when 90-day history aged out
+      const needsRecovery =
+        userObjId &&
+        (totalPlayed === 0 ||
+          (storedSongsPlayed === 0 && profileSeconds > historySeconds + 180) ||
+          (profileSeconds > 0 && (!facets.topArtists || facets.topArtists.length === 0)));
+      const recovery = needsRecovery
+        ? await recoverStatsFromEventsAndTaste(userObjId, user)
+        : null;
+
+      const topArtists = user
+        ? facets.topArtists?.length > 0
+          ? facets.topArtists
+          : recovery?.statsTopArtists || []
+        : [];
+      const topSongs = user
+        ? facets.topSongs?.length > 0
+          ? facets.topSongs
+          : recovery?.statsTopSongs || []
+        : [];
+      const languageBreakdown = user
+        ? facets.languageBreakdown?.length > 0
+          ? facets.languageBreakdown
+          : recovery?.statsLanguages || []
+        : [];
+      const totalSongsPlayed = reconcileTracksPlayedCount({
+        storedTracksPlayed: storedSongsPlayed,
+        historyTracksPlayed: totalPlayed,
+        eventTracksPlayed: recovery?.eventTracksPlayed || 0,
+        tasteTotalPlays: recovery?.tasteTotalPlays || 0,
+        historySeconds,
+        eventSeconds: recovery?.eventSeconds || 0,
+        profileSeconds,
+      });
 
       res.json({
-        totalSongsPlayed: totalPlayed,
-        totalListeningTime: user?.totalListeningTime || 0,
+        totalSongsPlayed,
+        totalListeningTime: profileSeconds,
         likedSongsCount: user?.likedSongs?.length || 0,
         topArtists,
         topSongs,

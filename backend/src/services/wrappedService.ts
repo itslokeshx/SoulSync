@@ -1,9 +1,12 @@
 import mongoose from "mongoose";
 import { ListeningHistory } from "../models/ListeningHistory.js";
+import { RecommendationEvent } from "../models/RecommendationEvent.js";
 import { findCatalogSongsByIds } from "../models/SongCatalog.js";
 import { User } from "../models/User.js";
+import { UserTasteProfile } from "../models/UserTasteProfile.js";
 import {
   decodeHtmlEntities,
+  fetchSongsByIds,
   getArtistDetails,
   getSongDetails,
   searchArtists,
@@ -86,7 +89,7 @@ export interface Wrapped2026Response {
   insights: WrappedInsights;
 }
 
-export const WRAPPED_2026_CACHE_PREFIX = "wrapped:v2:2026:";
+export const WRAPPED_2026_CACHE_PREFIX = "wrapped:v3:2026:";
 const WRAPPED_CACHE_TTL_SEC = 600; // 10 minutes
 const START_2026 = new Date("2026-01-01T00:00:00.000Z");
 const END_2026 = new Date("2026-12-31T23:59:59.999Z");
@@ -708,6 +711,463 @@ async function runWrappedAggregation(
   }
 }
 
+export interface RecoveredStatsResult {
+  eventTracksPlayed: number;
+  eventSeconds: number;
+  tasteTotalPlays: number;
+  agg: any;
+  statsTopArtists: { _id: string; count: number; albumArt: string }[];
+  statsTopSongs: {
+    _id: string;
+    title: string;
+    artist: string;
+    albumArt: string;
+    count: number;
+  }[];
+  statsLanguages: { _id: string; count: number }[];
+}
+
+export function reconcileTracksPlayedCount(params: {
+  storedTracksPlayed?: number;
+  historyTracksPlayed?: number;
+  eventTracksPlayed?: number;
+  tasteTotalPlays?: number;
+  historySeconds?: number;
+  eventSeconds?: number;
+  profileSeconds?: number;
+}): number {
+  const stored = Math.max(0, Number(params.storedTracksPlayed || 0) || 0);
+  const histTracks = Math.max(0, Number(params.historyTracksPlayed || 0) || 0);
+  const evTracks = Math.max(0, Number(params.eventTracksPlayed || 0) || 0);
+  const tasteTracks = Math.max(0, Number(params.tasteTotalPlays || 0) || 0);
+  const histSec = Math.max(0, Number(params.historySeconds || 0) || 0);
+  const evSec = Math.max(0, Number(params.eventSeconds || 0) || 0);
+  const profSec = Math.max(0, Number(params.profileSeconds || 0) || 0);
+
+  const knownLogged = Math.max(stored, histTracks, evTracks, tasteTracks);
+  const loggedSec = histTracks > 0 ? histSec : evSec;
+  const loggedCnt = histTracks > 0 ? histTracks : evTracks;
+  const avgTrackSec =
+    loggedCnt > 0 && loggedSec > 0
+      ? Math.max(120, Math.min(360, loggedSec / loggedCnt))
+      : 210;
+
+  if (knownLogged === 0 && profSec > 0) {
+    return Math.max(1, Math.round(profSec / avgTrackSec));
+  }
+
+  // Account for older plays that expired before the 90-day cutoff when cumulative counter wasn't backfilled
+  if (stored === 0 && profSec > loggedSec + 180) {
+    const agedOutTracks = Math.round((profSec - loggedSec) / avgTrackSec);
+    return Math.max(knownLogged, loggedCnt + agedOutTracks);
+  }
+
+  return knownLogged;
+}
+
+export async function recoverStatsFromEventsAndTaste(
+  userObjId: mongoose.Types.ObjectId,
+  userDoc: any,
+  options: { startDate?: Date; endDate?: Date; timeZone?: string } = {},
+): Promise<RecoveredStatsResult> {
+  const tz = sanitizeTimeZone(options.timeZone);
+  const dateFilter =
+    options.startDate && options.endDate
+      ? { timestamp: { $gte: options.startDate, $lte: options.endDate } }
+      : {};
+
+  const buildEventPipeline = (timezone: string): mongoose.PipelineStage[] => [
+    {
+      $match: {
+        userId: userObjId,
+        eventType: { $in: ["song_finished", "replay"] },
+        ...dateFilter,
+      },
+    },
+    // Deduplicate rapid accidental double-fires of the same songId within the same minute
+    {
+      $group: {
+        _id: {
+          songId: { $ifNull: ["$songId", ""] },
+          minuteBucket: {
+            $dateToString: {
+              format: "%Y-%m-%dT%H:%M",
+              date: "$timestamp",
+              timezone,
+            },
+          },
+        },
+        songId: { $first: { $ifNull: ["$songId", ""] } },
+        artistId: { $max: { $ifNull: ["$artistId", ""] } },
+        artist: { $max: { $ifNull: ["$artistName", ""] } },
+        duration: { $max: { $ifNull: ["$listeningDurationSeconds", 0] } },
+        language: { $max: { $ifNull: ["$contextLanguage", ""] } },
+        playedAt: { $first: "$timestamp" },
+      },
+    },
+    {
+      $facet: {
+        summary: [
+          {
+            $project: {
+              durationSec: { $max: [0, "$duration"] },
+              songId: 1,
+              hour: { $hour: { date: "$playedAt", timezone } },
+              dayStr: {
+                $dateToString: {
+                  format: "%Y-%m-%d",
+                  date: "$playedAt",
+                  timezone,
+                },
+              },
+            },
+          },
+          {
+            $group: {
+              _id: null,
+              totalTracksPlayed: { $sum: 1 },
+              totalSeconds: { $sum: "$durationSec" },
+              uniqueSongIds: { $addToSet: "$songId" },
+              activeDays: { $addToSet: "$dayStr" },
+              lateNightPlays: {
+                $sum: {
+                  $cond: [
+                    { $or: [{ $gte: ["$hour", 22] }, { $lt: ["$hour", 5] }] },
+                    1,
+                    0,
+                  ],
+                },
+              },
+              morningPlays: {
+                $sum: {
+                  $cond: [
+                    { $and: [{ $gte: ["$hour", 5] }, { $lt: ["$hour", 12] }] },
+                    1,
+                    0,
+                  ],
+                },
+              },
+              afternoonPlays: {
+                $sum: {
+                  $cond: [
+                    { $and: [{ $gte: ["$hour", 12] }, { $lt: ["$hour", 17] }] },
+                    1,
+                    0,
+                  ],
+                },
+              },
+              eveningPlays: {
+                $sum: {
+                  $cond: [
+                    { $and: [{ $gte: ["$hour", 17] }, { $lt: ["$hour", 22] }] },
+                    1,
+                    0,
+                  ],
+                },
+              },
+            },
+          },
+        ],
+        topTracks: [
+          { $match: { songId: { $exists: true, $nin: ["", null] } } },
+          {
+            $group: {
+              _id: "$songId",
+              artist: { $first: "$artist" },
+              duration: { $max: "$duration" },
+              playCount: { $sum: 1 },
+              lastPlayedAt: { $max: "$playedAt" },
+            },
+          },
+          { $sort: { playCount: -1, lastPlayedAt: -1 } },
+          { $limit: 10 },
+        ],
+        topArtists: [
+          {
+            $project: {
+              artistParts: { $split: [{ $ifNull: ["$artist", ""] }, ","] },
+              artistId: 1,
+              playedAt: 1,
+            },
+          },
+          { $unwind: { path: "$artistParts", includeArrayIndex: "artistIdx" } },
+          {
+            $project: {
+              name: { $trim: { input: "$artistParts" } },
+              lowerName: { $toLower: { $trim: { input: "$artistParts" } } },
+              artistId: {
+                $cond: [{ $eq: ["$artistIdx", 0] }, "$artistId", ""],
+              },
+              playedAt: 1,
+            },
+          },
+          {
+            $match: {
+              lowerName: {
+                $nin: ["", "unknown", "unknown artist", "various artists", "—"],
+              },
+            },
+          },
+          {
+            $group: {
+              _id: "$lowerName",
+              name: { $first: "$name" },
+              artistId: { $max: "$artistId" },
+              playCount: { $sum: 1 },
+              lastPlayedAt: { $max: "$playedAt" },
+            },
+          },
+          { $sort: { playCount: -1, lastPlayedAt: -1 } },
+          { $limit: 10 },
+        ],
+        uniqueArtistsCount: [
+          { $project: { artistParts: { $split: [{ $ifNull: ["$artist", ""] }, ","] } } },
+          { $unwind: "$artistParts" },
+          { $project: { lowerName: { $toLower: { $trim: { input: "$artistParts" } } } } },
+          {
+            $match: {
+              lowerName: {
+                $nin: ["", "unknown", "unknown artist", "various artists", "—"],
+              },
+            },
+          },
+          { $group: { _id: "$lowerName" } },
+          { $count: "count" },
+        ],
+        topLanguages: [
+          { $project: { lang: { $toLower: { $trim: { input: "$language" } } } } },
+          { $match: { lang: { $nin: ["", "unknown", "null"] } } },
+          { $group: { _id: "$lang", count: { $sum: 1 } } },
+          { $sort: { count: -1, _id: 1 } },
+        ],
+        peakMonth: [
+          {
+            $group: {
+              _id: { $month: { date: "$playedAt", timezone } },
+              totalSeconds: { $sum: { $max: [0, "$duration"] } },
+              playCount: { $sum: 1 },
+            },
+          },
+          { $sort: { totalSeconds: -1, playCount: -1, _id: 1 } },
+          { $limit: 1 },
+        ],
+        byHour: [
+          { $group: { _id: { $hour: { date: "$playedAt", timezone } }, plays: { $sum: 1 } } },
+          { $sort: { plays: -1, _id: 1 } },
+          { $limit: 1 },
+        ],
+        byDayOfWeek: [
+          { $group: { _id: { $dayOfWeek: { date: "$playedAt", timezone } }, plays: { $sum: 1 } } },
+          { $sort: { plays: -1, _id: 1 } },
+          { $limit: 1 },
+        ],
+        marathonDay: [
+          {
+            $group: {
+              _id: {
+                $dateToString: {
+                  format: "%Y-%m-%d",
+                  date: "$playedAt",
+                  timezone,
+                },
+              },
+              plays: { $sum: 1 },
+              totalSeconds: { $sum: { $max: [0, "$duration"] } },
+            },
+          },
+          { $sort: { plays: -1, totalSeconds: -1, _id: -1 } },
+          { $limit: 1 },
+        ],
+      },
+    },
+  ];
+
+  const [evAggRes, tasteDoc] = await Promise.all([
+    RecommendationEvent.aggregate(buildEventPipeline(tz))
+      .then((rows) => rows[0] || null)
+      .catch(() =>
+        tz !== "UTC"
+          ? RecommendationEvent.aggregate(buildEventPipeline("UTC"))
+              .then((rows) => rows[0] || null)
+              .catch(() => null)
+          : null,
+      ),
+    UserTasteProfile.findOne({ userId: userObjId })
+      .select("totalPlays artists languages recentSongIds")
+      .lean()
+      .catch(() => null),
+  ]);
+
+  const evSummary = evAggRes?.summary?.[0];
+  const eventTracksPlayed = Number(evSummary?.totalTracksPlayed || 0);
+  const eventSeconds = Math.max(0, Number(evSummary?.totalSeconds || 0));
+  const tasteTotalPlays = Math.max(0, Number(tasteDoc?.totalPlays || 0));
+
+  const rawEvTracks = Array.isArray(evAggRes?.topTracks) ? evAggRes.topTracks : [];
+  const tasteSongIds = Array.isArray(tasteDoc?.recentSongIds)
+    ? tasteDoc.recentSongIds.slice(0, 10)
+    : [];
+  const songIdsToHydrate = Array.from(
+    new Set([
+      ...rawEvTracks.map((t: any) => String(t._id || "").trim()),
+      ...tasteSongIds.map((id: any) => String(id || "").trim()),
+    ].filter(Boolean)),
+  );
+  const catalogDocs = songIdsToHydrate.length
+    ? await findCatalogSongsByIds(songIdsToHydrate).catch(() => [])
+    : [];
+  const catalogById = new Map<string, any>(catalogDocs.map((doc) => [doc.songId, doc]));
+
+  // Live-fetch up to 5 legacy track IDs absent from SongCatalog so "Unknown Track" resolves cleanly
+  const missingTopIds = rawEvTracks
+    .slice(0, 5)
+    .map((t: any) => String(t._id || "").trim())
+    .filter((id: string) => id && !catalogById.has(id));
+  if (missingTopIds.length > 0) {
+    const fetchedSongs = await withTimeout(
+      fetchSongsByIds(missingTopIds),
+      ENRICH_TIMEOUT_MS,
+      [],
+    );
+    for (const s of fetchedSongs) {
+      if (s?.id && !catalogById.has(s.id)) {
+        catalogById.set(s.id, {
+          songId: s.id,
+          name: s.name,
+          primaryArtists: s.primaryArtists,
+          image: s.image,
+          duration: s.duration,
+        });
+      }
+    }
+  }
+
+  let hydratedTopTracks = rawEvTracks.slice(0, 5).map((t: any) => {
+    const id = String(t._id || "").trim();
+    const cat = catalogById.get(id);
+    return {
+      _id: id,
+      title: cat?.name || "Unknown Track",
+      artist: cat?.primaryArtists || t.artist || "Unknown Artist",
+      coverUrl: cat?.image || "",
+      duration: Number(t.duration || cat?.duration || 0),
+      playCount: Number(t.playCount || 1),
+    };
+  });
+
+  if (hydratedTopTracks.length === 0 && tasteSongIds.length > 0) {
+    hydratedTopTracks = tasteSongIds
+      .map((id: string) => catalogById.get(id))
+      .filter(Boolean)
+      .slice(0, 5)
+      .map((cat: any) => ({
+        _id: cat.songId,
+        title: cat.name,
+        artist: cat.primaryArtists,
+        coverUrl: cat.image || "",
+        duration: Number(cat.duration || 0),
+        playCount: 1,
+      }));
+  }
+
+  if (hydratedTopTracks.length === 0 && Array.isArray(userDoc?.likedSongs) && userDoc.likedSongs.length > 0) {
+    hydratedTopTracks = userDoc.likedSongs.slice(0, 5).map((s: any) => ({
+      _id: String(s.songId || ""),
+      title: String(s.title || "Unknown Track"),
+      artist: String(s.artist || "Unknown Artist"),
+      coverUrl: String(s.albumArt || ""),
+      duration: Number(s.duration || 0),
+      playCount: 1,
+    }));
+  }
+
+  let hydratedTopArtists = Array.isArray(evAggRes?.topArtists)
+    ? evAggRes.topArtists.slice(0, 5)
+    : [];
+  if (hydratedTopArtists.length === 0 && Array.isArray(tasteDoc?.artists) && tasteDoc.artists.length > 0) {
+    hydratedTopArtists = tasteDoc.artists.slice(0, 5).map((a: any) => ({
+      _id: String(a.artistName || a.artistId || "").toLowerCase(),
+      name: String(a.artistName || a.artistId || "Unknown Artist"),
+      artistId: /^\d+$/.test(String(a.artistId || "")) ? String(a.artistId) : "",
+      imageUrl: "",
+      playCount: Math.max(1, Number(a.playCount || Math.round(a.score || 1))),
+    }));
+  }
+  if (hydratedTopArtists.length === 0 && Array.isArray(userDoc?.likedSongs) && userDoc.likedSongs.length > 0) {
+    const artistCounts = new Map<string, { name: string; imageUrl: string; count: number }>();
+    for (const s of userDoc.likedSongs) {
+      const primaryName = String(s?.artist || "").split(",")[0]?.trim();
+      const key = primaryName.toLowerCase();
+      if (!key || key === "unknown" || key === "unknown artist" || key === "various artists") {
+        continue;
+      }
+      const existing = artistCounts.get(key);
+      if (existing) {
+        existing.count += 1;
+      } else {
+        artistCounts.set(key, {
+          name: primaryName,
+          imageUrl: String(s?.albumArt || ""),
+          count: 1,
+        });
+      }
+    }
+    hydratedTopArtists = Array.from(artistCounts.entries())
+      .sort((a, b) => b[1].count - a[1].count)
+      .slice(0, 5)
+      .map(([lowerKey, info]) => ({
+        _id: lowerKey,
+        name: info.name,
+        artistId: "",
+        imageUrl: info.imageUrl,
+        playCount: info.count,
+      }));
+  }
+
+  let hydratedLangs = Array.isArray(evAggRes?.topLanguages)
+    ? evAggRes.topLanguages
+    : [];
+  if (hydratedLangs.length === 0 && Array.isArray(tasteDoc?.languages) && tasteDoc.languages.length > 0) {
+    hydratedLangs = tasteDoc.languages.map((l: any) => ({
+      _id: String(l.language || "").toLowerCase(),
+      count: Math.max(1, Number(l.playCount || Math.round((l.weight || 0.1) * 100))),
+    }));
+  }
+
+  const agg = {
+    ...(evAggRes || {}),
+    topTracks: hydratedTopTracks,
+    topArtists: hydratedTopArtists,
+    topLanguages: hydratedLangs,
+    uniqueArtistsCount:
+      evAggRes?.uniqueArtistsCount?.length > 0
+        ? evAggRes.uniqueArtistsCount
+        : hydratedTopArtists.length > 0
+          ? [{ count: tasteDoc?.artists?.length || hydratedTopArtists.length }]
+          : [],
+  };
+
+  return {
+    eventTracksPlayed,
+    eventSeconds,
+    tasteTotalPlays,
+    agg,
+    statsTopArtists: hydratedTopArtists.map((a: any) => ({
+      _id: a.name || a._id,
+      count: Number(a.playCount || 1),
+      albumArt: String(a.imageUrl || ""),
+    })),
+    statsTopSongs: hydratedTopTracks.map((t: any) => ({
+      _id: t._id,
+      title: t.title,
+      artist: t.artist,
+      albumArt: t.coverUrl || "",
+      count: Number(t.playCount || 1),
+    })),
+    statsLanguages: hydratedLangs,
+  };
+}
+
 export async function getWrapped2026(
   userId: string,
   timeZoneRaw?: string,
@@ -757,10 +1217,10 @@ export async function getWrapped2026(
   }
 
   const userObjId = new mongoose.Types.ObjectId(userId);
-  const [agg, userDoc] = await Promise.all([
+  const [liveAgg, userDoc] = await Promise.all([
     runWrappedAggregation(userObjId, timeZone),
     User.findById(userId)
-      .select("followedArtists totalListeningTime createdAt likedSongs")
+      .select("followedArtists totalListeningTime totalSongsPlayed createdAt likedSongs")
       .lean()
       .catch(() => null),
   ]);
@@ -772,13 +1232,17 @@ export async function getWrapped2026(
     ? userDoc.followedArtists.length
     : 0;
 
-  const summary = agg?.summary?.[0];
-  const historyTracksPlayed = Number(summary?.totalTracksPlayed || 0);
+  const liveSummary = liveAgg?.summary?.[0];
+  const historyTracksPlayed = Number(liveSummary?.totalTracksPlayed || 0);
+  const historySeconds = Math.max(0, Number(liveSummary?.totalSeconds || 0));
   const profileSeconds = Math.max(0, Number(userDoc?.totalListeningTime || 0) || 0);
+  const storedSongsPlayed = Math.max(0, Number((userDoc as any)?.totalSongsPlayed || 0) || 0);
   const accountCreatedIn2026OrLater =
     !userDoc?.createdAt || new Date(userDoc.createdAt) >= START_2026;
   const hasData =
-    historyTracksPlayed > 0 || (accountCreatedIn2026OrLater && profileSeconds > 0);
+    historyTracksPlayed > 0 ||
+    storedSongsPlayed > 0 ||
+    (accountCreatedIn2026OrLater && profileSeconds > 0);
 
   if (!hasData) {
     const emptyResponse: Wrapped2026Response = {
@@ -811,26 +1275,63 @@ export async function getWrapped2026(
     return emptyResponse;
   }
 
-  const historySeconds = Math.max(0, Number(summary?.totalSeconds || 0));
+  // Recover pre-90-day play breakdown when ListeningHistory expired or is empty
+  const recovery =
+    historyTracksPlayed === 0 ||
+    (profileSeconds > historySeconds + 600 && historyTracksPlayed < 3)
+      ? await recoverStatsFromEventsAndTaste(userObjId, userDoc, {
+          startDate: START_2026,
+          endDate: END_2026,
+          timeZone,
+        })
+      : null;
+
+  const agg =
+    historyTracksPlayed > 0
+      ? liveAgg
+      : recovery?.agg || liveAgg;
+
+  const summary = agg?.summary?.[0];
+  const effectiveDetailTracks = Math.max(
+    historyTracksPlayed,
+    recovery?.eventTracksPlayed || 0,
+  );
   const recentWindowMinutes =
     historySeconds > 0 ? Math.max(1, Math.round(historySeconds / 60)) : 0;
 
   // Reconcile rolling 90-day ListeningHistory sum against cumulative 2026 User.totalListeningTime
   // so Wrapped matches the Profile Page Listen Time accurately instead of under-reporting aged-out history.
   const totalListeningSeconds =
-    accountCreatedIn2026OrLater && profileSeconds > historySeconds
+    accountCreatedIn2026OrLater &&
+    profileSeconds > Math.max(historySeconds, recovery?.eventSeconds || 0)
       ? profileSeconds
-      : historySeconds;
+      : Math.max(historySeconds, recovery?.eventSeconds || 0);
+  const totalTracksPlayed = reconcileTracksPlayedCount({
+    storedTracksPlayed: storedSongsPlayed,
+    historyTracksPlayed,
+    eventTracksPlayed: recovery?.eventTracksPlayed || 0,
+    tasteTotalPlays: recovery?.tasteTotalPlays || 0,
+    historySeconds,
+    eventSeconds: recovery?.eventSeconds || 0,
+    profileSeconds: totalListeningSeconds,
+  });
+
   const totalMinutes =
     totalListeningSeconds > 0
       ? Math.max(1, Math.round(totalListeningSeconds / 60))
       : 0;
   const totalHoursFormatted = formatHoursMinutes(totalListeningSeconds);
 
-  const uniqueTracksCount = Array.isArray(summary?.uniqueSongIds)
-    ? summary.uniqueSongIds.filter(Boolean).length
-    : 0;
-  const uniqueArtistsCount = Number(agg?.uniqueArtistsCount?.[0]?.count || 0);
+  const uniqueTracksCount = Math.max(
+    Array.isArray(summary?.uniqueSongIds)
+      ? summary.uniqueSongIds.filter(Boolean).length
+      : 0,
+    Array.isArray(agg?.topTracks) ? agg.topTracks.length : 0,
+  );
+  const uniqueArtistsCount = Math.max(
+    Number(agg?.uniqueArtistsCount?.[0]?.count || 0),
+    Array.isArray(agg?.topArtists) ? agg.topArtists.length : 0,
+  );
 
   // Hydrate topTracks with SongCatalog previewUrls
   const rawTopTracks = Array.isArray(agg?.topTracks) ? agg.topTracks : [];
@@ -980,27 +1481,27 @@ export async function getWrapped2026(
   const eveningPlays = Number(summary?.eveningPlays || 0);
 
   const timeOfDayBreakdown =
-    historyTracksPlayed > 0
+    effectiveDetailTracks > 0
       ? [
           {
             period: "Dawn",
             plays: morningPlays,
-            percentage: Math.round((morningPlays / historyTracksPlayed) * 100),
+            percentage: Math.round((morningPlays / effectiveDetailTracks) * 100),
           },
           {
             period: "Afternoon",
             plays: afternoonPlays,
-            percentage: Math.round((afternoonPlays / historyTracksPlayed) * 100),
+            percentage: Math.round((afternoonPlays / effectiveDetailTracks) * 100),
           },
           {
             period: "Evening",
             plays: eveningPlays,
-            percentage: Math.round((eveningPlays / historyTracksPlayed) * 100),
+            percentage: Math.round((eveningPlays / effectiveDetailTracks) * 100),
           },
           {
             period: "After Dark",
             plays: lateNightPlays,
-            percentage: Math.round((lateNightPlays / historyTracksPlayed) * 100),
+            percentage: Math.round((lateNightPlays / effectiveDetailTracks) * 100),
           },
         ]
       : [];
@@ -1011,15 +1512,19 @@ export async function getWrapped2026(
   const activeDaysCount = activeDaysList.length;
   const longestStreakDays = computeLongestStreak(activeDaysList);
 
+  const detailSeconds =
+    historyTracksPlayed > 0 ? historySeconds : recovery?.eventSeconds || 0;
   const avgTrackDurationSec =
-    historyTracksPlayed > 0 && historySeconds > 0
-      ? Math.round(historySeconds / historyTracksPlayed)
-      : 0;
+    effectiveDetailTracks > 0 && detailSeconds > 0
+      ? Math.round(detailSeconds / effectiveDetailTracks)
+      : totalTracksPlayed > 0
+        ? Math.round(totalListeningSeconds / totalTracksPlayed)
+        : 0;
   const repeatRatePercent =
-    historyTracksPlayed > 0
+    effectiveDetailTracks > 0
       ? Math.max(
           0,
-          Math.round((1 - uniqueTracksCount / historyTracksPlayed) * 100),
+          Math.round((1 - uniqueTracksCount / effectiveDetailTracks) * 100),
         )
       : 0;
 
@@ -1042,8 +1547,8 @@ export async function getWrapped2026(
           day: DAY_NAMES[dayNum - 1],
           plays: dayPlays,
           percentage:
-            historyTracksPlayed > 0
-              ? Math.round((dayPlays / historyTracksPlayed) * 100)
+            effectiveDetailTracks > 0
+              ? Math.round((dayPlays / effectiveDetailTracks) * 100)
               : 0,
         }
       : { day: "—", plays: 0, percentage: 0 };
@@ -1069,13 +1574,13 @@ export async function getWrapped2026(
       : 0;
 
   const afterDarkPercent =
-    historyTracksPlayed > 0
-      ? Math.round((lateNightPlays / historyTracksPlayed) * 100)
+    effectiveDetailTracks > 0
+      ? Math.round((lateNightPlays / effectiveDetailTracks) * 100)
       : 0;
 
   const listeningPersona = computePersona({
     hasData: true,
-    totalTracksPlayed: historyTracksPlayed,
+    totalTracksPlayed,
     uniqueTracksCount,
     uniqueArtistsCount,
     lateNightPlays,
@@ -1087,7 +1592,7 @@ export async function getWrapped2026(
 
   const achievements = buildAchievements({
     totalMinutes,
-    totalTracksPlayed: historyTracksPlayed,
+    totalTracksPlayed,
     likedSongsCount,
     uniqueArtistsCount,
     longestStreakDays,
@@ -1100,7 +1605,7 @@ export async function getWrapped2026(
     year: 2026,
     hasData: true,
     totalMinutes,
-    totalTracksPlayed: historyTracksPlayed,
+    totalTracksPlayed,
     topTracks,
     topArtists,
     topLanguages,
