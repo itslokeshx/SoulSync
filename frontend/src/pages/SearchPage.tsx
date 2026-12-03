@@ -250,6 +250,7 @@ function AlbumCard({
 
 function ArtistCard({
   artist,
+  onClick,
 }: {
   artist: any;
   onClick?: (id: string) => void;
@@ -259,24 +260,44 @@ function ArtistCard({
     artist.follower_count || artist.followers
       ? `${(parseInt(artist.follower_count || artist.followers, 10) / 1000000).toFixed(1)}M followers`
       : "Artist";
+  const artistId = artist?.id ? String(artist.id) : "";
+
+  const handleOpen = () => {
+    if (!artistId || !onClick) return;
+    analytics.track("search_result_click", {
+      item_id: artistId,
+      item_type: "artist",
+      title: artist.name,
+    });
+    onClick(artistId);
+  };
 
   return (
     <div
-      className="relative bg-white/[0.03] p-4 rounded-2xl border border-white/5 flex flex-col items-center text-center"
+      onClick={handleOpen}
+      role="button"
+      tabIndex={0}
+      onKeyDown={(e) => {
+        if (e.key === "Enter" || e.key === " ") {
+          e.preventDefault();
+          handleOpen();
+        }
+      }}
+      className="group relative bg-white/[0.03] hover:bg-white/[0.08] p-4 rounded-2xl transition-all duration-200 cursor-pointer border border-white/5 hover:border-white/10 hover:scale-[1.02] flex flex-col items-center text-center"
     >
-      <div className="relative w-28 h-28 md:w-32 md:h-32 rounded-full overflow-hidden mb-3 bg-neutral-900 shadow-md ring-2 ring-white/10">
+      <div className="relative w-28 h-28 md:w-32 md:h-32 rounded-full overflow-hidden mb-3 bg-neutral-900 shadow-md ring-2 ring-white/10 group-hover:ring-sp-green/50 transition-all">
         <img
           src={img}
           alt={artist.name}
-          className="w-full h-full object-cover"
+          className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
           onError={onImgErr}
         />
       </div>
-      <h3 className="text-sm font-bold text-white truncate max-w-full">
+      <h3 className="text-sm font-bold text-white truncate max-w-full group-hover:text-sp-green transition-colors">
         {artist.name}
       </h3>
       <p className="text-xs text-white/50 truncate mt-1">{followers}</p>
-      <span className="mt-2 inline-flex items-center px-2.5 py-0.5 rounded-full text-[10px] font-semibold bg-white/10 text-white/70">
+      <span className="mt-2 inline-flex items-center px-2.5 py-0.5 rounded-full text-[10px] font-semibold bg-white/10 text-white/70 group-hover:bg-sp-green/15 group-hover:text-sp-green transition-colors">
         Artist
       </span>
     </div>
@@ -406,8 +427,16 @@ export function SearchPage() {
       e.preventDefault();
       if (selectedIndex >= 0 && suggestions[selectedIndex]) {
         const item = suggestions[selectedIndex];
-        setQuery(item.query || item.text);
-        handleSearchSubmit(item.query || item.text);
+        if (item.type === "artist" && item.id) {
+          saveRecentSearch(item.text);
+          refreshRecentSearches();
+          setShowSuggestions(false);
+          setSelectedIndex(-1);
+          navigate(`/artist/${item.id}`);
+        } else {
+          setQuery(item.query || item.text);
+          handleSearchSubmit(item.query || item.text);
+        }
       } else {
         handleSearchSubmit(query);
       }
@@ -519,8 +548,16 @@ export function SearchPage() {
                   <div
                     key={idx}
                     onClick={() => {
-                      setQuery(item.query || item.text);
-                      handleSearchSubmit(item.query || item.text);
+                      if (item.type === "artist" && item.id) {
+                        saveRecentSearch(item.text);
+                        refreshRecentSearches();
+                        setShowSuggestions(false);
+                        setSelectedIndex(-1);
+                        navigate(`/artist/${item.id}`);
+                      } else {
+                        setQuery(item.query || item.text);
+                        handleSearchSubmit(item.query || item.text);
+                      }
                     }}
                     className={`flex items-center gap-3 px-3.5 py-3 rounded-xl cursor-pointer text-sm transition-all duration-150 active:scale-[0.99] ${
                       selectedIndex === idx
@@ -739,6 +776,7 @@ export function SearchPage() {
                       <ArtistCard
                         key={artist.id}
                         artist={artist}
+                        onClick={(id) => navigate(`/artist/${id}`)}
                       />
                     ))}
                   </div>
@@ -822,6 +860,7 @@ export function SearchPage() {
                     <ArtistCard
                       key={artist.id}
                       artist={artist}
+                      onClick={(id) => navigate(`/artist/${id}`)}
                     />
                   ))}
                 </div>

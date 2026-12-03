@@ -30,6 +30,7 @@ import { useApp } from "../context/AppContext";
 import { useUIStore } from "../store/uiStore";
 import { useAuth } from "../auth/AuthContext";
 import * as backendApi from "../api/backend";
+import toast from "react-hot-toast";
 
 const ARTIST_ECOSYSTEMS: Record<string, string[]> = {
   tamil: [
@@ -133,7 +134,7 @@ export const ArtistPage = () => {
     return new Set(list);
   })();
 
-  // Check localStorage for follow state
+  // Check localStorage and sync server follow state
   useEffect(() => {
     if (!artistId) return;
     try {
@@ -143,8 +144,9 @@ export const ArtistPage = () => {
       setIsFollowing(followed.map(String).includes(String(artistId)));
     } catch {}
 
+    if (!user) return;
     backendApi.getFollowedArtists().then((list) => {
-      if (Array.isArray(list) && list.length > 0) {
+      if (Array.isArray(list)) {
         const ids = list.map((a) => String(a.id));
         localStorage.setItem("ss_followed_artists", JSON.stringify(ids));
         localStorage.setItem("ss_followed_artists_full", JSON.stringify(list));
@@ -152,7 +154,7 @@ export const ArtistPage = () => {
         window.dispatchEvent(new Event("soulsync:followed_artists_updated"));
       }
     }).catch(() => {});
-  }, [artistId]);
+  }, [artistId, user?._id]);
 
   const toggleFollow = () => {
     if (!artistId || !artist) return;
@@ -168,19 +170,20 @@ export const ArtistPage = () => {
       let updatedFull: any[];
 
       const strId = String(artistId);
+      const cleanName =
+        artist.name && !/^\d+$/.test(String(artist.name).trim())
+          ? artist.name
+          : artistId === "456269"
+            ? "A.R. Rahman"
+            : "Artist";
 
       if (isFollowing) {
         updatedIds = followedIds.filter((id) => String(id) !== strId);
         updatedFull = followedFull.filter((a) => String(a.id) !== strId);
-        backendApi.unfollowArtist(strId).catch(() => {});
+        if (user) backendApi.unfollowArtist(strId).catch(() => {});
+        toast.success(`Unfollowed ${cleanName}`);
       } else {
         updatedIds = [...followedIds.filter((id) => String(id) !== strId), strId];
-        const cleanName =
-          artist.name && !/^\d+$/.test(String(artist.name).trim())
-            ? artist.name
-            : artistId === "456269"
-              ? "A.R. Rahman"
-              : "Artist";
         const artistObj = {
           id: strId,
           name: cleanName,
@@ -188,7 +191,8 @@ export const ArtistPage = () => {
           follower_count: artist.follower_count || artist.followers || "1000000",
         };
         updatedFull = [artistObj, ...followedFull.filter((a) => String(a.id) !== strId)];
-        backendApi.followArtist(artistObj).catch(() => {});
+        if (user) backendApi.followArtist(artistObj).catch(() => {});
+        toast.success(`Following ${cleanName}`);
       }
 
       localStorage.setItem("ss_followed_artists", JSON.stringify(updatedIds));
@@ -718,20 +722,30 @@ export const ArtistPage = () => {
             <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-4">
               {similarArtists.map((sim: any) => {
                 const simImg = bestImg(sim.image) || FALLBACK_IMG;
+                const simId = sim.id ? String(sim.id) : "";
                 return (
                   <div
                     key={sim.id}
-                    className="relative bg-white/[0.03] p-4 rounded-2xl border border-white/5 flex flex-col items-center text-center"
+                    onClick={() => simId && navigate(`/artist/${simId}`)}
+                    role="button"
+                    tabIndex={0}
+                    onKeyDown={(e) => {
+                      if ((e.key === "Enter" || e.key === " ") && simId) {
+                        e.preventDefault();
+                        navigate(`/artist/${simId}`);
+                      }
+                    }}
+                    className="group relative bg-white/[0.03] hover:bg-white/[0.08] p-4 rounded-2xl border border-white/5 hover:border-white/10 hover:scale-[1.02] flex flex-col items-center text-center cursor-pointer transition-all duration-200"
                   >
-                    <div className="relative w-24 h-24 md:w-28 md:h-28 rounded-full overflow-hidden mb-3 bg-neutral-900 shadow-md ring-2 ring-white/10">
+                    <div className="relative w-24 h-24 md:w-28 md:h-28 rounded-full overflow-hidden mb-3 bg-neutral-900 shadow-md ring-2 ring-white/10 group-hover:ring-sp-green/50 transition-all">
                       <img
                         src={simImg}
                         alt={sim.name}
-                        className="w-full h-full object-cover"
+                        className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
                         onError={onImgErr}
                       />
                     </div>
-                    <h3 className="text-xs font-bold text-white truncate max-w-full">
+                    <h3 className="text-xs font-bold text-white truncate max-w-full group-hover:text-sp-green transition-colors">
                       {sim.name}
                     </h3>
                     <span className="mt-1.5 text-[10px] font-semibold text-white/50">

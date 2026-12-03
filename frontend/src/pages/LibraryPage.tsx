@@ -77,8 +77,9 @@ export default function LibraryPage() {
       setFollowedArtists([]);
     }
 
+    if (!user) return;
     api.getFollowedArtists().then((list) => {
-      if (Array.isArray(list) && list.length > 0) {
+      if (Array.isArray(list)) {
         const cleaned = list.map((art: any) => {
           let name = (art.name || "").trim();
           if (!name || /^\d+$/.test(name) || name === "null") {
@@ -98,7 +99,7 @@ export default function LibraryPage() {
     window.addEventListener("soulsync:followed_artists_updated", loadFollowedArtists);
     return () =>
       window.removeEventListener("soulsync:followed_artists_updated", loadFollowedArtists);
-  }, []);
+  }, [user?._id]);
 
   useEffect(() => {
     api
@@ -343,14 +344,23 @@ export default function LibraryPage() {
             {followedArtists.map((art) => (
               <div
                 key={art.id}
-                className="p-3 rounded-2xl bg-white/[0.03] border border-white/5 text-center flex flex-col items-center"
+                onClick={() => art?.id && navigate(`/artist/${art.id}`)}
+                role="button"
+                tabIndex={0}
+                onKeyDown={(e) => {
+                  if ((e.key === "Enter" || e.key === " ") && art?.id) {
+                    e.preventDefault();
+                    navigate(`/artist/${art.id}`);
+                  }
+                }}
+                className="group p-3 rounded-2xl bg-white/[0.03] hover:bg-white/[0.08] border border-white/5 hover:border-white/10 text-center flex flex-col items-center cursor-pointer transition-all"
               >
                 <img
                   src={art.image || FALLBACK_IMG}
                   onError={onImgErr}
-                  className="w-16 h-16 sm:w-20 sm:h-20 rounded-full object-cover shadow-md mb-2"
+                  className="w-16 h-16 sm:w-20 sm:h-20 rounded-full object-cover shadow-md mb-2 group-hover:scale-105 transition-transform"
                 />
-                <p className="text-xs font-bold text-white truncate w-full">
+                <p className="text-xs font-bold text-white truncate w-full group-hover:text-sp-green transition-colors">
                   {art.name}
                 </p>
                 <span className="text-[10px] text-purple-400 font-medium mt-0.5">
