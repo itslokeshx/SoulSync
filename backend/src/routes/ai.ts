@@ -87,10 +87,12 @@ function sseEvent(res: Response, event: string, data: unknown) {
 
 // ─── Helper: parse song list string ─────────────────────────────────────────
 function parseSongList(input: string): string[] {
-  return input
-    .split(/[\n,]/)
+  const normalized = input.replace(/\u00a0/g, " ");
+  const separator = normalized.includes("\n") ? /\n/ : /[\n,]/;
+  return normalized
+    .split(separator)
     .map((s) => s.replace(/^\d+[\.\)\]]\s*/, "").trim())
-    .filter((s) => s.length > 0 && s.length < 200);
+    .filter((s) => s.length > 0 && s.length < 250);
 }
 
 function cleanSongTitleForSearch(title: string): string {
@@ -260,12 +262,25 @@ async function searchOneSong(
         .toLowerCase()
         .replace(/[^a-z0-9\s]/g, " ")
         .trim();
-      const artists = (song.artists?.primary || []).map((a: any) =>
-        a.name
-          .toLowerCase()
-          .replace(/[^a-z0-9\s]/g, " ")
-          .trim(),
-      );
+      const artists: string[] = [];
+      if (typeof song.primaryArtists === "string" && song.primaryArtists) {
+        for (const part of song.primaryArtists.split(/[,/&]+/)) {
+          const clean = part
+            .toLowerCase()
+            .replace(/[^a-z0-9\s]/g, " ")
+            .trim();
+          if (clean) artists.push(clean);
+        }
+      }
+      if (Array.isArray(song.artists?.primary)) {
+        for (const a of song.artists.primary) {
+          const clean = String(a?.name || "")
+            .toLowerCase()
+            .replace(/[^a-z0-9\s]/g, " ")
+            .trim();
+          if (clean) artists.push(clean);
+        }
+      }
       if (song.subtitle) {
         artists.push(
           song.subtitle
@@ -285,17 +300,18 @@ async function searchOneSong(
         score += 30;
       }
 
-      // Artist hint bonus
+      // Artist hint bonus (supports comma-separated multi-artist hints from Spotify/YT)
       if (artistHint) {
-        const hintLower = artistHint
-          .toLowerCase()
-          .replace(/[^a-z0-9\s]/g, " ")
-          .trim();
-        if (
+        const hintParts = artistHint
+          .split(/[,/&]+/)
+          .map((p) => p.toLowerCase().replace(/[^a-z0-9\s]/g, " ").trim())
+          .filter((p) => p.length > 1);
+        const matchedArtist = hintParts.some((hintLower) =>
           artists.some(
             (a: string) => a.includes(hintLower) || hintLower.includes(a),
-          )
-        ) {
+          ),
+        );
+        if (matchedArtist) {
           score += 40;
         }
       }
@@ -412,6 +428,7 @@ async function processChunkWithGroq(
       "You are a music search optimizer for JioSaavn (Indian music platform). Return ONLY valid JSON. No explanation. No markdown.",
       `Convert these song inputs to optimized JioSaavn search queries. Each query should be the song title + artist name to find the EXACT original song (not covers or remixes).${langInstruction}\n\nSongs:\n${songList.join("\n")}\n\nReturn exactly:\n{"queries": [{"original": "input", "searchQuery": "optimized query with artist name", "artistHint": "primary artist name or null", "movieHint": "movie/album name or null", "languageHint": "${languageHint || "null"}"}]}`,
       1200,
+      { expectJson: true },
     );
     const parsed = JSON.parse(groqResult);
     if (Array.isArray(parsed.queries) && parsed.queries.length > 0) {
@@ -461,6 +478,34 @@ Return JSON:
 {"songs": ["Song Title - Artist Name", ...], "playlistName": "creative 4-word playlist name"}`;
 }
 
+function normalizeSuggestedSong(entry: unknown): string | null {
+  if (typeof entry === "string") {
+    const trimmed = entry.trim();
+    return trimmed.length >= 2 ? trimmed : null;
+  }
+  if (entry && typeof entry === "object") {
+    const obj = entry as Record<string, unknown>;
+    const title = String(obj.title || obj.song || obj.name || "").trim();
+    const artist = String(obj.artist || obj.artists || "").trim();
+    if (title) return artist ? `${title} - ${artist}` : title;
+  }
+  return null;
+}
+
+function sendBuildError(
+  res: Response,
+  statusCode: number,
+  message: string,
+): void {
+  const payload = { error: message, message };
+  if (res.headersSent) {
+    sseEvent(res, "error", payload);
+    res.end();
+  } else {
+    res.status(statusCode).json(payload);
+  }
+}
+
 // ─── POST /api/ai/build-playlist ─────────────────────────────────────────────
 router.post(
   "/build-playlist",
@@ -472,30 +517,29 @@ router.post(
       req.body.stream === true;
 
     try {
-      const hasKeys = [
-        process.env.GROQ_KEY_1,
-        process.env.GROQ_KEY_2,
-        process.env.GROQ_KEY_3,
-      ].some(Boolean);
-      if (!hasKeys) {
-        res
-          .status(503)
-          .json({ error: "AI service not configured. Add GROQ_KEY env vars." });
+      const { songs, mood, targetCount, playlistName: providedPlaylistName } = req.body;
+      const maxSongs = Math.min(parseInt(targetCount) || 20, MAX_TARGET_COUNT);
+      const hasSongsInput = Array.isArray(songs)
+        ? songs.length > 0
+        : typeof songs === "string" && songs.trim().length > 0;
+      const hasMoodInput = typeof mood === "string" && mood.trim().length > 0;
+
+      if (!hasSongsInput && !hasMoodInput) {
+        sendBuildError(res, 400, "Provide song names or a mood description");
         return;
       }
 
-      const { songs, mood, targetCount } = req.body;
-      const maxSongs = Math.min(parseInt(targetCount) || 20, MAX_TARGET_COUNT);
-
-      if (!songs && !mood) {
-        res
-          .status(400)
-          .json({ error: "Provide song names or a mood description" });
+      if (hasMoodInput && !hasSongsInput && !groqManager.hasAnyKey()) {
+        sendBuildError(
+          res,
+          503,
+          "AI service not configured. Add GROQ_KEY env vars.",
+        );
         return;
       }
 
       // ── Detect language from user's input ──
-      const detectedLang = mood ? detectLanguage(mood) : null;
+      const detectedLang = hasMoodInput ? detectLanguage(mood) : null;
 
       // ── SSE setup ──
       if (isSSE) {
@@ -511,7 +555,7 @@ router.post(
       };
 
       // ── Mood-based generation ──
-      if (mood && !songs) {
+      if (hasMoodInput && !hasSongsInput) {
         // Request 80% more songs than the user asked for so that search
         // failures and language-mismatch filtering don't shrink the final
         // playlist below the target count.
@@ -531,6 +575,7 @@ router.post(
           "You are a world-class music curator. Return ONLY valid JSON, no explanation.",
           moodPrompt,
           tokenBudget,
+          { expectJson: true },
         );
 
         let songList: string[] = [];
@@ -553,14 +598,20 @@ router.post(
           }
 
           if (Array.isArray(parsed)) {
-            songList = parsed.slice(0, requestCount);
+            songList = parsed
+              .map(normalizeSuggestedSong)
+              .filter((s): s is string => Boolean(s))
+              .slice(0, requestCount);
           } else if (parsed && typeof parsed === "object") {
-            songList = (
+            const rawItems =
               parsed.songs ||
               parsed.tracks ||
               parsed.playlist ||
-              []
-            ).slice(0, requestCount);
+              [];
+            songList = (Array.isArray(rawItems) ? rawItems : [])
+              .map(normalizeSuggestedSong)
+              .filter((s): s is string => Boolean(s))
+              .slice(0, requestCount);
             playlistName = parsed.playlistName || parsed.title || playlistName;
           }
         } catch (err) {
@@ -594,21 +645,14 @@ router.post(
                 err,
                 moodResult
               );
-              if (res.headersSent) {
-                sseEvent(res, "error", { error: "AI response parsing failed" });
-                res.end();
-              } else {
-                res.status(500).json({ error: "AI response parsing failed" });
-              }
+              sendBuildError(res, 500, "AI response parsing failed");
               return;
             }
           }
         }
 
         if (songList.length === 0) {
-          res
-            .status(400)
-            .json({ error: "Could not generate songs for this mood" });
+          sendBuildError(res, 400, "Could not generate songs for this mood");
           return;
         }
 
@@ -623,7 +667,8 @@ router.post(
             // Extract artist hint from "Song - Artist" format
             const parts = s.split(" - ");
             const songTitle = parts[0]?.trim() || s;
-            const artistFromList = parts.length > 1 ? parts[1]?.trim() : null;
+            const artistFromList =
+              parts.length > 1 ? parts.slice(1).join(" ").trim() : null;
             const searchQ = artistFromList
               ? `${songTitle} ${artistFromList}`
               : parseQuery(s).expandedQueries[0] || s;
@@ -705,14 +750,16 @@ router.post(
       ).slice(0, maxSongs);
 
       if (songList.length === 0) {
-        res.status(400).json({ error: "No songs provided" });
+        sendBuildError(res, 400, "No songs provided");
         return;
       }
 
       // Cache check
-      const cacheKey = `ai:playlist:v3:${crypto
+      const cleanNameForKey =
+        typeof providedPlaylistName === "string" ? providedPlaylistName.trim() : "";
+      const cacheKey = `ai:playlist:v4:${crypto
         .createHash("md5")
-        .update(songList.join("|") + maxSongs + (detectedLang || ""))
+        .update(songList.join("|") + maxSongs + (detectedLang || "") + cleanNameForKey)
         .digest("hex")}`;
       const cached = await redisGet(cacheKey);
       if (cached) {
@@ -749,17 +796,22 @@ router.post(
         };
       });
 
-      // Generate playlist name in parallel
-      const [playlistName] = await Promise.all([
-        groqManager
-          .callWithFallback(
-            "Return ONLY a creative 4-word playlist name. No quotes, no explanation.",
-            `Creative 4-word playlist name for: ${songList.slice(0, 5).join(", ")}`,
-            60,
-          )
-          .then((n) => n.replace(/['"]/g, "").trim() || "My SoulSync Mix")
-          .catch(() => "My SoulSync Mix"),
-      ]);
+      // Use caller-provided playlist name (e.g., from Spotify/YT import), or generate one if Groq is available
+      const cleanProvidedName =
+        typeof providedPlaylistName === "string" ? providedPlaylistName.trim() : "";
+      const playlistName = cleanProvidedName
+        ? cleanProvidedName
+        : groqManager.hasAnyKey()
+          ? await groqManager
+              .callWithFallback(
+                "Return ONLY a creative 4-word playlist name. No quotes, no explanation.",
+                `Creative 4-word playlist name for: ${songList.slice(0, 5).join(", ")}`,
+                200,
+                { expectJson: false },
+              )
+              .then((n) => n.replace(/['"]/g, "").trim() || "My SoulSync Mix")
+              .catch(() => "My SoulSync Mix")
+          : "My SoulSync Mix";
 
       emit("progress", {
         step: "searching",
@@ -817,8 +869,10 @@ router.post(
         },
       };
 
-      // Cache 30 min
-      await redisSet(cacheKey, JSON.stringify(finalResult), 1800);
+      // Cache 30 min only when at least one track matched
+      if (finalResult.stats.found > 0) {
+        await redisSet(cacheKey, JSON.stringify(finalResult), 1800).catch(() => {});
+      }
 
       emit("progress", {
         step: "done",
@@ -833,13 +887,7 @@ router.post(
       }
     } catch (err) {
       console.error("[AI] Build playlist error:", err);
-      const errMsg = { error: "AI playlist generation failed" };
-      if (res.headersSent) {
-        sseEvent(res, "error", errMsg);
-        res.end();
-      } else {
-        res.status(500).json(errMsg);
-      }
+      sendBuildError(res, 500, "AI playlist generation failed");
     }
   },
 );

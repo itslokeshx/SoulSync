@@ -46,9 +46,14 @@ export async function importSpotifyPlaylist(
                 const trackList: any[] = entity.trackList || [];
                 const songNames = trackList
                     .map((t: any) => {
-                        const title = t.title || t.name || "";
-                        const artist = t.subtitle || t.artist || "";
-                        return title ? `${title} ${artist}`.trim() : null;
+                        const title = String(t.title || t.name || "")
+                            .replace(/\u00a0/g, " ")
+                            .trim();
+                        const artist = String(t.subtitle || t.artist || "")
+                            .replace(/\u00a0/g, " ")
+                            .trim();
+                        if (!title) return null;
+                        return artist ? `${title} - ${artist}` : title;
                     })
                     .filter(Boolean) as string[];
 
@@ -121,9 +126,14 @@ export async function importSpotifyPlaylist(
                 const songNames = trackList
                     .map((item: any) => {
                         const t = item?.track || item;
-                        const title = t?.title || t?.name || "";
-                        const artist = t?.subtitle || t?.artists?.[0]?.name || "";
-                        return title ? `${title} ${artist}`.trim() : null;
+                        const title = String(t?.title || t?.name || "")
+                            .replace(/\u00a0/g, " ")
+                            .trim();
+                        const artist = String(t?.subtitle || t?.artists?.[0]?.name || "")
+                            .replace(/\u00a0/g, " ")
+                            .trim();
+                        if (!title) return null;
+                        return artist ? `${title} - ${artist}` : title;
                     })
                     .filter(Boolean) as string[];
 

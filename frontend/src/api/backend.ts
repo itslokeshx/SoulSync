@@ -500,7 +500,11 @@ export async function buildAIPlaylist(
   songs?: string[],
   mood?: string,
 ): Promise<AIPlaylistResult> {
-  const { data } = await api.post("/api/ai/build-playlist", { songs, mood });
+  const { data } = await api.post(
+    "/api/ai/build-playlist",
+    { songs, mood },
+    { timeout: 120000 },
+  );
   return data;
 }
 
@@ -542,10 +546,15 @@ export async function buildPlaylistFromImport(
   songNames: string[],
   playlistName?: string,
 ): Promise<any> {
-  const { data } = await api.post("/api/ai/build-playlist", {
-    songs: songNames.join("\n"),
-    targetCount: songNames.length,
-  });
+  const { data } = await api.post(
+    "/api/ai/build-playlist",
+    {
+      songs: songNames.join("\n"),
+      targetCount: songNames.length,
+      playlistName,
+    },
+    { timeout: 120000 },
+  );
   return data;
 }
 

@@ -19,10 +19,7 @@ import * as api from "../../api/backend";
 import toast from "react-hot-toast";
 import { analytics } from "../../services/analytics";
 
-const BACKEND_URL = (
-  import.meta.env.VITE_BACKEND_URL ||
-  "https://soulsync-backend-a5fs.onrender.com"
-).replace(/\/$/, "");
+const BACKEND_URL = api.BACKEND_URL;
 const MAX_SONGS_INPUT = 100;
 const MAX_CHARS = 10000;
 
@@ -150,34 +147,41 @@ export function AIPlaylistModal() {
           if (trimmed.startsWith("event: ")) {
             currentEvent = trimmed.slice(7).trim();
           } else if (trimmed.startsWith("data: ")) {
+            const rawPayload = trimmed.slice(6);
+            let data: any;
             try {
-              const data = JSON.parse(trimmed.slice(6));
-              if (currentEvent === "progress") {
-                setStreamProgress({
-                  message: data.message ?? "",
-                  percent: data.percent ?? 0,
-                });
-              } else if (currentEvent === "song" && data.song) {
-                setStreamedSongs((prev) => {
-                  if (prev.find((s) => s.id === data.song.id)) return prev;
-                  return [...prev, data.song];
-                });
-              } else if (currentEvent === "done") {
-                setResults(data);
-                setPlaylistName(data.playlistName || "AI Mix");
-                const ids = new Set<string>(
-                  [...(data.matched || []), ...(data.partial || [])]
-                    .map((m: any) => m.song?.id)
-                    .filter(Boolean),
-                );
-                setSelected(ids);
-                setGenerating(false);
-                return;
-              } else if (currentEvent === "error") {
-                throw new Error(data.message || "AI error");
+              data = JSON.parse(rawPayload);
+            } catch {
+              if (currentEvent === "error") {
+                throw new Error(rawPayload || "AI error");
               }
-            } catch (parseErr: any) {
-              if (parseErr?.message) throw parseErr;
+              currentEvent = "";
+              continue;
+            }
+
+            if (currentEvent === "progress") {
+              setStreamProgress({
+                message: data.message ?? "",
+                percent: data.percent ?? 0,
+              });
+            } else if (currentEvent === "song" && data.song) {
+              setStreamedSongs((prev) => {
+                if (prev.find((s) => s.id === data.song.id)) return prev;
+                return [...prev, data.song];
+              });
+            } else if (currentEvent === "done") {
+              setResults(data);
+              setPlaylistName(data.playlistName || "AI Mix");
+              const ids = new Set<string>(
+                [...(data.matched || []), ...(data.partial || [])]
+                  .map((m: any) => m.song?.id)
+                  .filter(Boolean),
+              );
+              setSelected(ids);
+              setGenerating(false);
+              return;
+            } else if (currentEvent === "error") {
+              throw new Error(data.message || data.error || "AI error");
             }
             currentEvent = "";
           } else if (trimmed === "") {
@@ -185,6 +189,7 @@ export function AIPlaylistModal() {
           }
         }
       }
+      throw new Error("AI stream ended unexpectedly. Please try again.");
     } catch (err: any) {
       const msg = err?.message || "AI generation failed. Please try again.";
       toast.error(msg);
@@ -209,19 +214,29 @@ export function AIPlaylistModal() {
         // Map song objects → PlaylistSong schema { songId, title, artist, albumArt, duration, downloadUrl }
         const songs = allSongs
           .filter((s: any) => s?.id && selected.has(s.id))
-          .map((s: any) => ({
-            songId: s.id,
-            title: s.name || s.title || "",
-            artist: getArtists(s),
-            albumArt: bestImg(s.image) || "",
-            duration: s.duration || 0,
-            downloadUrl: (s.download_url || s.downloadUrl || []).map(
-              (u: any) => ({
+          .map((s: any) => {
+            const urls = (s.download_url || s.downloadUrl || [])
+              .map((u: any) => ({
                 quality: u.quality || "",
                 url: u.link || u.url || "",
-              }),
-            ),
-          }));
+              }))
+              .filter((u: any) => u.url);
+            if (
+              urls.length === 0 &&
+              typeof s.streamUrl === "string" &&
+              s.streamUrl.startsWith("http")
+            ) {
+              urls.push({ quality: "320kbps", url: s.streamUrl });
+            }
+            return {
+              songId: s.id,
+              title: s.name || s.title || "",
+              artist: getArtists(s),
+              albumArt: bestImg(s.image) || "",
+              duration: s.duration || 0,
+              downloadUrl: urls,
+            };
+          });
         const playlist = await api.createPlaylist({
           name: playlistName,
           isAIGenerated: true,

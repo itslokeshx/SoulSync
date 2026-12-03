@@ -121,16 +121,27 @@ export default function ImportPage() {
       dlUrls = Array.isArray(song.download_url) ? song.download_url : [];
     }
     
+    const mappedUrls = dlUrls
+      .map((d: any) => ({
+        quality: d.quality || "",
+        url: d.link || d.url || "",
+      }))
+      .filter((d: any) => d.url);
+    if (
+      mappedUrls.length === 0 &&
+      typeof song.streamUrl === "string" &&
+      song.streamUrl.startsWith("http")
+    ) {
+      mappedUrls.push({ quality: "320kbps", url: song.streamUrl });
+    }
+
     return {
       songId: song.id,
       title: song.name || song.title || "",
       artist: artistName,
       albumArt,
       duration: Number(song.duration) || 0,
-      downloadUrl: dlUrls.map((d: any) => ({
-        quality: d.quality || "",
-        url: d.link || d.url || "",
-      })),
+      downloadUrl: mappedUrls,
     };
   };
 
@@ -173,7 +184,7 @@ export default function ImportPage() {
         );
       }
     } catch (err: any) {
-      setError(err.response?.data?.error || "AI matching failed");
+      setError(err.response?.data?.error || err.message || "AI matching failed");
     } finally {
       setMatching(false);
     }
