@@ -19,10 +19,13 @@ const googleClient = new OAuth2Client(
 
 // ── Shared helpers ──────────────────────────────────────────────────────────
 
+const SESSION_TTL_SEC = 180 * 24 * 60 * 60; // 180 days rolling session for Web & APK
+const SESSION_RENEW_AFTER_SEC = 24 * 60 * 60; // Silently refresh tokens older than 24h
+
 function signJwt(userId: string, extra?: Record<string, string>) {
   const secret = process.env.JWT_SECRET!;
   return jwt.sign({ userId, ...extra }, secret, {
-    expiresIn: "30d",
+    expiresIn: SESSION_TTL_SEC,
   });
 }
 
@@ -32,11 +35,21 @@ function setAuthCookie(res: Response, token: string) {
     httpOnly: true,
     secure: isProd,
     sameSite: isProd ? "none" : "lax",
-    maxAge: 30 * 24 * 60 * 60 * 1000,
+    maxAge: SESSION_TTL_SEC * 1000,
   });
   if (isProd) {
     console.log("[Auth] Setting secure cross-site cookie");
   }
+}
+
+function getRequestAuthToken(req: {
+  cookies?: Record<string, string>;
+  headers?: { authorization?: string };
+}): string | null {
+  if (req.cookies?.saavn_token) return req.cookies.saavn_token;
+  const authHeader = req.headers?.authorization;
+  if (authHeader?.startsWith("Bearer ")) return authHeader.slice(7);
+  return null;
 }
 
 // ── Validation schemas ──────────────────────────────────────────────────────
@@ -627,15 +640,16 @@ router.post("/logout", (_req: AuthRequest, res: Response): void => {
   res.json({ success: true });
 });
 
-// GET /api/auth/me — Get current user
+// GET /api/auth/me — Get current user & silently renew rolling session token
 router.get(
   "/me",
   softAuth,
   async (req: SoftAuthRequest, res: Response): Promise<void> => {
     try {
       res.setHeader("Cache-Control", "private, no-store");
+      const rawToken = getRequestAuthToken(req);
       if (!req.userId) {
-        res.json({ user: null });
+        res.json({ user: null, tokenInvalid: Boolean(rawToken) });
         return;
       }
       const user = await User.findById(req.userId).select("-likedSongs").lean();
@@ -643,10 +657,52 @@ router.get(
         res.status(404).json({ error: "User not found" });
         return;
       }
-      res.json({ user });
+
+      // Sliding session renewal: refresh cookie + return renewed Bearer token if >24h old or cookie-only
+      let renewedToken: string | undefined;
+      let shouldRenew = !req.headers.authorization?.startsWith("Bearer ");
+      if (!shouldRenew && rawToken) {
+        const decoded = jwt.decode(rawToken) as { iat?: number } | null;
+        const ageSec = decoded?.iat
+          ? Math.floor(Date.now() / 1000) - decoded.iat
+          : SESSION_RENEW_AFTER_SEC + 1;
+        if (ageSec >= SESSION_RENEW_AFTER_SEC) shouldRenew = true;
+      }
+      if (shouldRenew) {
+        renewedToken = signJwt(String(user._id));
+        setAuthCookie(res, renewedToken);
+      }
+
+      res.json({ user, ...(renewedToken ? { token: renewedToken } : {}) });
     } catch (err) {
       console.error("[Auth] Get me error:", err);
       res.status(500).json({ error: "Server error" });
+    }
+  },
+);
+
+// POST /api/auth/refresh — Explicitly renew active session token
+router.post(
+  "/refresh",
+  authMiddleware,
+  async (req: AuthRequest, res: Response): Promise<void> => {
+    try {
+      res.setHeader("Cache-Control", "private, no-store");
+      if (!req.userId) {
+        res.status(401).json({ error: "Authentication required" });
+        return;
+      }
+      const exists = await User.findById(req.userId).select("_id").lean();
+      if (!exists) {
+        res.status(401).json({ error: "User not found" });
+        return;
+      }
+      const token = signJwt(String(exists._id));
+      setAuthCookie(res, token);
+      res.json({ token });
+    } catch (err) {
+      console.error("[Auth] Refresh error:", err);
+      res.status(500).json({ error: "Failed to refresh session" });
     }
   },
 );

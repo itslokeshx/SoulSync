@@ -87,28 +87,28 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [user, setUser] = useState<User | null>(() => readCachedUser());
   const [isLoading, setIsLoading] = useState<boolean>(() => !readCachedUser());
 
-  // Check existing session on mount (load native token first)
+  // Check existing session on mount & periodically renew rolling token on resume
   useEffect(() => {
     let active = true;
-    async function init() {
+    let lastCheckedAt = 0;
+
+    async function verifyAndRefreshSession() {
       const hadCachedUser = !!readCachedUser();
       try {
         await loadNativeToken();
-        const u = await api.getMe();
+        const { user: u, confirmedUnauthenticated } = await api.getMeStatus();
         if (!active) return;
+        lastCheckedAt = Date.now();
         if (u) {
           setUser(u);
           writeCachedUser(u);
           analytics.setUserId(u._id);
           analytics.setUserProperty("login_type", u.googleId ? "google" : "email");
-        } else if (typeof navigator === "undefined" || navigator.onLine !== false) {
-          if (hadCachedUser && !api.getNativeToken()) {
-            // Token cleared (401) or missing session
-            setUser(null);
-            clearSessionCaches();
-          } else if (!hadCachedUser) {
-            setUser(null);
-          }
+        } else if (confirmedUnauthenticated && hadCachedUser) {
+          setUser(null);
+          clearSessionCaches();
+        } else if (!hadCachedUser) {
+          setUser(null);
         }
       } catch {
         if (!hadCachedUser && active) setUser(null);
@@ -116,7 +116,14 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         if (active) setIsLoading(false);
       }
     }
-    init();
+    verifyAndRefreshSession();
+
+    const onVisibility = () => {
+      if (document.visibilityState === "visible" && Date.now() - lastCheckedAt > 6 * 60 * 60 * 1000) {
+        void verifyAndRefreshSession();
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibility);
 
     const handleUnauthorized = () => {
       setUser(null);
@@ -126,6 +133,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     window.addEventListener("soulsync:unauthorized", handleUnauthorized);
     return () => {
       active = false;
+      document.removeEventListener("visibilitychange", onVisibility);
       window.removeEventListener("soulsync:unauthorized", handleUnauthorized);
     };
   }, []);

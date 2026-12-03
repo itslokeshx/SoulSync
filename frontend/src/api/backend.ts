@@ -16,9 +16,36 @@ export const api = axios.create({
   timeout: 30000,
 });
 
-// ── Native and Web token management ──
+// ── Native and Web token management (dual-backed: localStorage + Capacitor Preferences) ──
+const TOKEN_STORAGE_KEY = "auth_token_web";
+const NATIVE_PREF_KEY = "auth_token";
 let _nativeToken: string | null = null;
 let _adminToken: string | null = null;
+let _tokenLoadPromise: Promise<string | null> | null = null;
+let _verifySessionPromise: Promise<"valid" | "invalid" | "offline"> | null = null;
+
+function setAuthHeaderOnConfig(config: any, token: string): void {
+  if (!config.headers) {
+    config.headers = { Authorization: `Bearer ${token}` };
+    return;
+  }
+  if (typeof config.headers.set === "function") {
+    config.headers.set("Authorization", `Bearer ${token}`);
+  } else {
+    config.headers.Authorization = `Bearer ${token}`;
+  }
+}
+
+function getSentBearerToken(config: any): string {
+  const raw =
+    (typeof config?.headers?.get === "function"
+      ? config.headers.get("Authorization")
+      : undefined) ||
+    config?.headers?.Authorization ||
+    config?.headers?.authorization ||
+    "";
+  return typeof raw === "string" && raw.startsWith("Bearer ") ? raw.slice(7) : "";
+}
 
 export function setNativeToken(token: string | null) {
   _nativeToken = token;
@@ -26,53 +53,91 @@ export function setNativeToken(token: string | null) {
 
 export function getNativeToken(): string | null {
   if (!_nativeToken && typeof window !== "undefined") {
-    const webToken = localStorage.getItem("auth_token_web");
-    if (webToken) _nativeToken = webToken;
+    try {
+      const webToken = localStorage.getItem(TOKEN_STORAGE_KEY);
+      if (webToken) _nativeToken = webToken;
+    } catch {}
   }
   return _nativeToken;
 }
 
-/** Load token from Capacitor Preferences (call once on app start) */
+/** Load token from Capacitor Preferences + localStorage backup (single-flight safe) */
 export async function loadNativeToken(): Promise<string | null> {
-  if (isNative()) {
+  let lsToken: string | null = null;
+  if (typeof window !== "undefined") {
     try {
-      const { Preferences } = await import("@capacitor/preferences");
-      const { value } = await Preferences.get({ key: "auth_token" });
-      if (value) _nativeToken = value;
-      return value;
-    } catch {
-      return null;
-    }
-  } else {
-    const val = localStorage.getItem("auth_token_web");
-    if (val) _nativeToken = val;
-    return val;
-  }
-}
-
-/** Save token to Capacitor Preferences */
-export async function saveNativeToken(token: string): Promise<void> {
-  _nativeToken = token;
-  if (isNative()) {
-    try {
-      const { Preferences } = await import("@capacitor/preferences");
-      await Preferences.set({ key: "auth_token", value: token });
+      lsToken = localStorage.getItem(TOKEN_STORAGE_KEY);
     } catch {}
-  } else {
-    localStorage.setItem("auth_token_web", token);
+  }
+  if (lsToken) _nativeToken = lsToken;
+
+  if (isNative()) {
+    try {
+      const { Preferences } = await import("@capacitor/preferences");
+      const { value } = await Preferences.get({ key: NATIVE_PREF_KEY });
+      if (value) {
+        _nativeToken = value;
+        if (typeof window !== "undefined" && value !== lsToken) {
+          try {
+            localStorage.setItem(TOKEN_STORAGE_KEY, value);
+          } catch {}
+        }
+        return value;
+      }
+      // If WebView localStorage still has token while Preferences was empty, backfill Preferences
+      if (lsToken) {
+        await Preferences.set({ key: NATIVE_PREF_KEY, value: lsToken }).catch(() => {});
+        return lsToken;
+      }
+      return null;
+    } catch {
+      return _nativeToken;
+    }
+  }
+  return lsToken || _nativeToken;
+}
+
+function ensureTokenLoaded(): Promise<string | null> {
+  const immediate = getNativeToken();
+  if (immediate) return Promise.resolve(immediate);
+  if (!_tokenLoadPromise) {
+    _tokenLoadPromise = loadNativeToken().finally(() => {
+      _tokenLoadPromise = null;
+    });
+  }
+  return _tokenLoadPromise;
+}
+
+/** Save token redundantly across localStorage + Capacitor Preferences */
+export async function saveNativeToken(token: string): Promise<void> {
+  if (!token) return;
+  _nativeToken = token;
+  if (typeof window !== "undefined") {
+    try {
+      localStorage.setItem(TOKEN_STORAGE_KEY, token);
+    } catch {}
+  }
+  if (isNative()) {
+    try {
+      const { Preferences } = await import("@capacitor/preferences");
+      await Preferences.set({ key: NATIVE_PREF_KEY, value: token });
+    } catch {}
   }
 }
 
-/** Clear stored native token */
+/** Clear stored token from memory, localStorage, and Capacitor Preferences */
 export async function clearNativeToken(): Promise<void> {
   _nativeToken = null;
+  if (typeof window !== "undefined") {
+    try {
+      localStorage.removeItem(TOKEN_STORAGE_KEY);
+    } catch {}
+  }
   if (isNative()) {
     try {
       const { Preferences } = await import("@capacitor/preferences");
-      await Preferences.remove({ key: "auth_token" });
+      await Preferences.remove({ key: NATIVE_PREF_KEY });
     } catch {}
-  } else {
-    localStorage.removeItem("auth_token_web");
   }
 }
 
@@ -83,11 +148,10 @@ export function isServiceDegraded(): boolean {
   return Date.now() < _serviceBackoffUntil;
 }
 
-// Attach Bearer token for native requests (and web fallback)
-api.interceptors.request.use((config) => {
+// Attach Bearer token for native + web requests (awaits native token hydration so frame-1 calls never 401)
+api.interceptors.request.use(async (config) => {
   if (Date.now() < _serviceBackoffUntil) {
     const url = config.url || "";
-    // Allow admin, health, cookie updates, and stream requests during backoff
     if (!url.includes("/cookies") && !url.includes("/health") && !url.includes("/admin") && !url.includes("/stream")) {
       const err = new Error("Music service temporarily degraded. Backing off for recovery.");
       (err as any).isBackoff = true;
@@ -97,25 +161,46 @@ api.interceptors.request.use((config) => {
 
   const isAdminRequest = config.url?.includes("/admin") || config.url?.includes("/api/feedback/admin");
   if (isAdminRequest && _adminToken) {
-    if (config.headers && typeof config.headers.set === 'function') {
-      config.headers.set("Authorization", `Bearer ${_adminToken}`);
-    } else {
-      config.headers.Authorization = `Bearer ${_adminToken}`;
-    }
+    setAuthHeaderOnConfig(config, _adminToken);
   } else {
-    const token = getNativeToken();
+    const token = await ensureTokenLoaded();
     if (token) {
-      if (config.headers && typeof config.headers.set === 'function') {
-        config.headers.set("Authorization", `Bearer ${token}`);
-      } else {
-        config.headers.Authorization = `Bearer ${token}`;
-      }
+      setAuthHeaderOnConfig(config, token);
     }
   }
   return config;
 });
 
-// Intercept responses to silently handle expected 401s for guest users and track 503 backoffs
+async function verifySessionWithServer(): Promise<"valid" | "invalid" | "offline"> {
+  if (_verifySessionPromise) return _verifySessionPromise;
+  _verifySessionPromise = (async () => {
+    try {
+      const token = await ensureTokenLoaded();
+      const { data } = await axios.get(`${BACKEND_URL}/api/auth/me`, {
+        withCredentials: true,
+        timeout: 15000,
+        headers: token ? { Authorization: `Bearer ${token}` } : undefined,
+      });
+      if (data?.user) {
+        if (data.token) await saveNativeToken(data.token);
+        return "valid";
+      }
+      if (data?.tokenInvalid || token === getNativeToken()) {
+        return "invalid";
+      }
+      return "invalid";
+    } catch (err: any) {
+      const status = err?.response?.status;
+      if (status === 401 || status === 404) return "invalid";
+      return "offline";
+    } finally {
+      _verifySessionPromise = null;
+    }
+  })();
+  return _verifySessionPromise;
+}
+
+// Intercept responses: retry 401 if token wasn't attached/refreshed, verify before clearing session
 api.interceptors.response.use(
   (response) => {
     const contentType = String(response.headers?.["content-type"] || "");
@@ -127,7 +212,7 @@ api.interceptors.response.use(
     }
     return response;
   },
-  (error) => {
+  async (error) => {
     if (error.response?.status === 503) {
       const retryAfterHeader = error.response.headers?.["retry-after"];
       const retryAfter = parseInt(retryAfterHeader || "15", 10);
@@ -135,9 +220,9 @@ api.interceptors.response.use(
       console.warn(`[API] Music service degraded (503) — backing off requests for ${retryAfter}s`);
     }
 
-    // Silence expected guest 401s on /api/auth/me & /api/playlists while clearing expired sessions elsewhere
     if (error.response?.status === 401) {
-      const url = String(error.config?.url || "");
+      const reqConfig = error.config as any;
+      const url = String(reqConfig?.url || "");
       const isExpectedGuestCheck =
         url.includes("/api/auth/me") || url.includes("/api/playlists");
       if (isExpectedGuestCheck) {
@@ -149,11 +234,39 @@ api.interceptors.response.use(
         url.includes("/api/auth/login") ||
         url.includes("/api/auth/register") ||
         url.includes("/api/auth/google") ||
+        url.includes("/api/auth/refresh") ||
+        url.includes("/api/auth/logout") ||
         url.includes("/api/admin") ||
         url.includes("/api/announcements/admin") ||
         url.includes("/api/feedback/admin");
-      if (!isCredentialOrAdminAttempt) {
-        clearNativeToken().catch(() => {});
+
+      if (!isCredentialOrAdminAttempt && reqConfig && !reqConfig._authRetried) {
+        const sentToken = getSentBearerToken(reqConfig);
+        const currentToken = await ensureTokenLoaded();
+
+        // Race guard: if token just loaded or refreshed concurrently, retry once transparently
+        if (currentToken && sentToken !== currentToken) {
+          reqConfig._authRetried = true;
+          setAuthHeaderOnConfig(reqConfig, currentToken);
+          return api(reqConfig);
+        }
+
+        // Verify with /api/auth/me before ever wiping user session (never logout on transient blips/offline)
+        const status = await verifySessionWithServer();
+        if (status === "valid") {
+          const freshToken = getNativeToken();
+          if (freshToken) {
+            reqConfig._authRetried = true;
+            setAuthHeaderOnConfig(reqConfig, freshToken);
+            return api(reqConfig);
+          }
+          return Promise.reject(error);
+        }
+        if (status === "offline") {
+          return Promise.reject(error);
+        }
+
+        await clearNativeToken().catch(() => {});
         if (typeof window !== "undefined") {
           window.dispatchEvent(new CustomEvent("soulsync:unauthorized"));
         }
@@ -252,16 +365,39 @@ export async function resetPassword(
   await api.post("/api/auth/reset-password", { token, newPassword });
 }
 
-export async function getMe(): Promise<User | null> {
+export async function getMeStatus(): Promise<{
+  user: User | null;
+  confirmedUnauthenticated: boolean;
+}> {
   try {
     const { data } = await api.get("/api/auth/me", { timeout: 45000 });
-    return data.user;
-  } catch (err: any) {
-    if (err?.response?.status === 401) {
+    if (data?.token) {
+      await saveNativeToken(data.token);
+    }
+    if (data?.user) {
+      return { user: data.user, confirmedUnauthenticated: false };
+    }
+    if (data?.tokenInvalid) {
       await clearNativeToken();
     }
-    return null;
+    return { user: null, confirmedUnauthenticated: true };
+  } catch (err: any) {
+    const status = err?.response?.status;
+    if (status === 401 || status === 404) {
+      await clearNativeToken();
+      if (typeof window !== "undefined") {
+        window.dispatchEvent(new CustomEvent("soulsync:unauthorized"));
+      }
+      return { user: null, confirmedUnauthenticated: true };
+    }
+    // Timeout / network error / 5xx (e.g., Render cold sleep or offline): keep session intact
+    return { user: null, confirmedUnauthenticated: false };
   }
+}
+
+export async function getMe(): Promise<User | null> {
+  const { user } = await getMeStatus();
+  return user;
 }
 
 // ── User ────────────────────────────────────────────────────────────────────

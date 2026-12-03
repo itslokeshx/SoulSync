@@ -11,7 +11,6 @@ import { useDuoStore, getPersistedSession } from "./duoStore";
 import {
   createSession as apiCreateSession,
   joinSession as apiJoinSession,
-  clearNativeToken,
 } from "../api/backend";
 import { analytics } from "../services/analytics";
 
@@ -155,8 +154,7 @@ export function useDuo({
       } catch (err: any) {
         console.error("[Duo] Create error:", err?.response?.status || err?.message || err);
         if (err?.response?.status === 401) {
-          await clearNativeToken();
-          addToast("Session expired. Please try logging out and logging back in!", "error", 6000);
+          addToast("Session check failed. Please reopen SoulLink or log back in.", "error", 5000);
         } else if (err?.response?.status === 403) {
           addToast("You don't have permission to create a session.", "error");
         } else if (err?.code === "ECONNABORTED" || err?.message?.includes("timeout")) {
@@ -229,8 +227,7 @@ export function useDuo({
       } catch (err: any) {
         console.error("[Duo] Join error:", err?.response?.status || err?.message || err);
         if (err?.response?.status === 401) {
-          await clearNativeToken();
-          addToast("Session expired. Please try logging out and logging back in!", "error", 6000);
+          addToast("Session check failed. Please reopen SoulLink or log back in.", "error", 5000);
         } else if (err?.response?.status === 404) {
           addToast("Session not found. Check the code and try again.", "error");
         } else if (err?.response?.status === 409) {
