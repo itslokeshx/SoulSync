@@ -456,34 +456,17 @@ export default function WrappedModal({
     const down = pointerDownRef.current;
     pointerDownRef.current = null;
 
-    const wasHolding = holdTriggeredRef.current;
     holdTriggeredRef.current = false;
     setIsHolding(false);
     if (!down || loading || !!error || !data) return;
 
     const dx = e.clientX - down.x;
     const dy = e.clientY - down.y;
-    const dist = Math.hypot(dx, dy);
-    const elapsed = performance.now() - down.time;
 
-    // Horizontal swipe works across all non-orb surfaces (even over cards/lists)
-    if (!down.isOrb && Math.abs(dx) > 38 && Math.abs(dx) > Math.abs(dy) * 1.15) {
+    // Horizontal swipe on mobile / touch (tap-to-advance intentionally removed)
+    if (!down.isOrb && Math.abs(dx) > 42 && Math.abs(dx) > Math.abs(dy) * 1.15) {
       if (dx < 0) goNext();
       else goPrev();
-      return;
-    }
-
-    if (down.interactive) return;
-
-    // Quick click/tap to move: left 32% = prev, right 68% = next
-    if (!wasHolding && elapsed < 380 && dist < 24) {
-      const rect = containerRef.current?.getBoundingClientRect();
-      const leftBound = rect ? rect.left + rect.width * 0.32 : window.innerWidth * 0.32;
-      if (e.clientX < leftBound) {
-        goPrev();
-      } else {
-        goNext();
-      }
     }
   };
 
@@ -576,7 +559,7 @@ export default function WrappedModal({
         />
       </div>
 
-      {/* Desktop Edge Hover Click Zones for Effortless PC Navigation */}
+      {/* PC Side Arrow Navigation (single clean control on desktop) */}
       {activeSlide > 0 && (
         <button
           type="button"
@@ -586,7 +569,7 @@ export default function WrappedModal({
             goPrev();
           }}
           aria-label="Previous slide"
-          className="hidden lg:flex items-center justify-center fixed left-4 top-1/2 -translate-y-1/2 z-30 w-11 h-11 rounded-full bg-white/[0.04] hover:bg-white/[0.1] border border-white/[0.08] text-white/60 hover:text-white transition-all active:scale-95"
+          className="hidden md:flex items-center justify-center fixed left-5 top-1/2 -translate-y-1/2 z-30 w-11 h-11 rounded-full bg-white/[0.05] hover:bg-white/[0.12] border border-white/[0.1] text-white/70 hover:text-white transition-all active:scale-95"
         >
           <ChevronLeft size={20} />
         </button>
@@ -600,7 +583,7 @@ export default function WrappedModal({
             goNext();
           }}
           aria-label="Next slide"
-          className="hidden lg:flex items-center justify-center fixed right-4 top-1/2 -translate-y-1/2 z-30 w-11 h-11 rounded-full bg-white/[0.04] hover:bg-white/[0.1] border border-white/[0.08] text-white/60 hover:text-white transition-all active:scale-95"
+          className="hidden md:flex items-center justify-center fixed right-5 top-1/2 -translate-y-1/2 z-30 w-11 h-11 rounded-full bg-white/[0.05] hover:bg-white/[0.12] border border-white/[0.1] text-white/70 hover:text-white transition-all active:scale-95"
         >
           <ChevronRight size={20} />
         </button>
@@ -679,36 +662,6 @@ export default function WrappedModal({
                 {manualPaused ? <Play size={13} className="ml-0.5" /> : <Pause size={13} />}
               </button>
             )}
-
-            {/* Desktop Prev/Next compact */}
-            <div className="hidden sm:flex lg:hidden items-center gap-1">
-              <button
-                type="button"
-                data-interactive="true"
-                disabled={activeSlide === 0}
-                onClick={(e) => {
-                  e.stopPropagation();
-                  goPrev();
-                }}
-                className="w-8 h-8 rounded-full bg-white/[0.04] border border-white/[0.08] flex items-center justify-center text-white/60 hover:text-white hover:bg-white/[0.08] disabled:opacity-30 transition-colors"
-                aria-label="Previous slide"
-              >
-                <ChevronLeft size={15} />
-              </button>
-              <button
-                type="button"
-                data-interactive="true"
-                disabled={activeSlide === TOTAL_SLIDES - 1}
-                onClick={(e) => {
-                  e.stopPropagation();
-                  goNext();
-                }}
-                className="w-8 h-8 rounded-full bg-white/[0.04] border border-white/[0.08] flex items-center justify-center text-white/60 hover:text-white hover:bg-white/[0.08] disabled:opacity-30 transition-colors"
-                aria-label="Next slide"
-              >
-                <ChevronRight size={15} />
-              </button>
-            </div>
 
             {/* PC Native Fullscreen Toggle */}
             {typeof document !== "undefined" && document.fullscreenEnabled && (
@@ -1627,7 +1580,7 @@ export default function WrappedModal({
         ) : null}
       </div>
 
-      {/* Bottom Navigation & Hint Bar (works cleanly on mobile & desktop) */}
+      {/* Bottom Bar: Mobile Back/Next (single mobile control), PC clean status */}
       <div
         data-interactive="true"
         className="relative z-20 w-full max-w-4xl mx-auto px-4 sm:px-8 pt-1 pb-1 flex items-center justify-between gap-3"
@@ -1639,21 +1592,21 @@ export default function WrappedModal({
             e.stopPropagation();
             goPrev();
           }}
-          className="inline-flex items-center gap-1 px-3 py-1.5 rounded-full bg-white/[0.05] hover:bg-white/[0.1] border border-white/[0.08] text-white/75 hover:text-white disabled:opacity-25 font-mono text-[10px] tracking-[0.14em] uppercase transition-all active:scale-95"
+          className="md:hidden inline-flex items-center gap-1 px-3.5 py-1.5 rounded-full bg-white/[0.05] hover:bg-white/[0.1] border border-white/[0.08] text-white/80 hover:text-white disabled:opacity-25 font-mono text-[10px] tracking-[0.14em] uppercase transition-all active:scale-95"
           aria-label="Previous slide"
         >
           <ChevronLeft size={13} />
           <span>Back</span>
         </button>
 
-        <span className="font-mono text-[10px] tracking-[0.16em] uppercase text-white/40 text-center">
+        <span className="font-mono text-[10px] tracking-[0.16em] uppercase text-white/40 text-center md:text-left">
           0{activeSlide + 1} / 0{TOTAL_SLIDES}
-          <span className="hidden sm:inline">
-            {" · "}
-            {activeSlide < TOTAL_SLIDES - 1
-              ? "TAP SIDES · HOLD TO PAUSE"
-              : "TAP RECEIPT TO STAMP"}
-          </span>
+        </span>
+
+        <span className="hidden md:inline font-mono text-[10px] tracking-[0.16em] uppercase text-white/35">
+          {activeSlide < TOTAL_SLIDES - 1
+            ? "HOLD TO PAUSE · ARROWS TO MOVE"
+            : "TAP RECEIPT TO STAMP · 2026 WRAPPED"}
         </span>
 
         <button
@@ -1663,7 +1616,7 @@ export default function WrappedModal({
             e.stopPropagation();
             goNext();
           }}
-          className="inline-flex items-center gap-1 px-3 py-1.5 rounded-full bg-white/[0.05] hover:bg-white/[0.1] border border-white/[0.08] text-white/75 hover:text-white disabled:opacity-25 font-mono text-[10px] tracking-[0.14em] uppercase transition-all active:scale-95"
+          className="md:hidden inline-flex items-center gap-1 px-3.5 py-1.5 rounded-full bg-white/[0.05] hover:bg-white/[0.1] border border-white/[0.08] text-white/80 hover:text-white disabled:opacity-25 font-mono text-[10px] tracking-[0.14em] uppercase transition-all active:scale-95"
           aria-label="Next slide"
         >
           <span>Next</span>

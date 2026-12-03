@@ -1,7 +1,9 @@
 import { useState, useEffect, useCallback, useMemo } from "react";
 import { Outlet, useNavigate, useLocation } from "react-router-dom";
 import { AnimatePresence } from "framer-motion";
-import { Search, Music2, ChevronLeft, WifiOff, Download } from "lucide-react";
+import { Search, Music2, ChevronLeft, WifiOff, Download, Sparkles, X } from "lucide-react";
+import { useAuth } from "../../auth/AuthContext";
+import { hasSeenWrapped2026, markWrapped2026Seen } from "../../utils/wrappedNotice";
 import { useNetwork } from "../../providers/NetworkProvider";
 import { usePlayerStore } from "../../store/playerStore";
 import { useQueueStore } from "../../store/queueStore";
@@ -200,6 +202,7 @@ function NowPlayingContainer({
 export function AppLayout() {
   const navigate = useNavigate();
   const location = useLocation();
+  const { user } = useAuth();
   const { gate, isAuthenticated } = useAuthGate();
   useAnnouncements();
 
@@ -216,6 +219,73 @@ export function AppLayout() {
   useEffect(() => {
     setNpOpen(false);
   }, [location.pathname]);
+
+  // Notify authenticated users once on app entry if they haven't explored 2026 Wrapped yet
+  useEffect(() => {
+    if (!isAuthenticated || !user?._id) return;
+    if (location.pathname === "/profile") return;
+    if (hasSeenWrapped2026(user._id)) return;
+    try {
+      if (sessionStorage.getItem("ss_wrapped_2026_prompted") === "1") return;
+    } catch {
+      return;
+    }
+
+    const userId = user._id;
+    const timer = setTimeout(() => {
+      if (hasSeenWrapped2026(userId)) return;
+      try {
+        sessionStorage.setItem("ss_wrapped_2026_prompted", "1");
+      } catch {}
+
+      toast.custom(
+        (t) => (
+          <div
+            className={`pointer-events-auto flex items-center gap-3 px-4 py-3 rounded-2xl bg-[#0c0c0e]/95 backdrop-blur-xl border border-sp-green/35 shadow-[0_12px_36px_rgba(0,0,0,0.65)] max-w-sm w-full transition-all duration-300 ${
+              t.visible ? "opacity-100 translate-y-0" : "opacity-0 -translate-y-2"
+            }`}
+          >
+            <div className="w-9 h-9 rounded-xl bg-sp-green/15 border border-sp-green/30 flex items-center justify-center shrink-0">
+              <Sparkles size={16} className="text-sp-green" />
+            </div>
+            <div className="min-w-0 flex-1">
+              <p className="text-xs font-extrabold text-white truncate">
+                Your 2026 Wrapped is ready
+              </p>
+              <p className="text-[11px] text-white/50 truncate">
+                Tap to view in your Profile
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                toast.dismiss(t.id);
+                markWrapped2026Seen(userId);
+                navigate("/profile?wrapped=1");
+              }}
+              className="px-3 py-1.5 rounded-full bg-sp-green hover:bg-sp-green/90 text-black text-[11px] font-extrabold transition-all active:scale-95 shrink-0"
+            >
+              Open
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                toast.dismiss(t.id);
+                markWrapped2026Seen(userId);
+              }}
+              aria-label="Dismiss Wrapped notification"
+              className="p-1 text-white/40 hover:text-white transition-colors shrink-0"
+            >
+              <X size={14} />
+            </button>
+          </div>
+        ),
+        { id: "wrapped-2026-notify", duration: 7500 },
+      );
+    }, 1100);
+
+    return () => clearTimeout(timer);
+  }, [isAuthenticated, user?._id, location.pathname, navigate]);
 
   const currentSong = usePlayerStore((s) => s.currentSong);
   const isPlaying = usePlayerStore((s) => s.isPlaying);

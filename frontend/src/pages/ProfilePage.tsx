@@ -1,6 +1,6 @@
 import { Suspense, lazy, useState, useEffect, useCallback } from "react";
 import { createPortal } from "react-dom";
-import { useNavigate } from "react-router-dom";
+import { useLocation, useNavigate } from "react-router-dom";
 import { motion } from "framer-motion";
 import {
   LogOut,
@@ -31,6 +31,7 @@ import { FeedbackModal } from "../components/ui/FeedbackModal";
 import { FeedbackHistoryModal } from "../components/ui/FeedbackHistoryModal";
 import { useAnnouncements } from "../hooks/useAnnouncements";
 import { analytics } from "../services/analytics";
+import { markWrapped2026Seen, useWrappedUnseen } from "../utils/wrappedNotice";
 
 const WrappedModal = lazy(() => import("../components/wrapped/WrappedModal"));
 
@@ -80,6 +81,8 @@ export default function ProfilePage() {
   const { user, logout, updateUser, isAuthenticated } = useAuth();
   const { likedSongs } = useApp();
   const navigate = useNavigate();
+  const location = useLocation();
+  const wrappedUnseen = useWrappedUnseen(user?._id);
   const apkUrl = useApkDownloadUrl();
   const [stats, setStats] = useState<UserStats | null>(null);
   const [loading, setLoading] = useState(true);
@@ -188,14 +191,24 @@ export default function ProfilePage() {
     }
   }, [user]);
 
-  const handleOpenWrapped = () => {
+  const handleOpenWrapped = useCallback(() => {
     setWrappedOpen(true);
+    markWrapped2026Seen(user?._id);
     if (!wrappedData && !wrappedLoading) {
       fetchWrapped(true);
     } else if (wrappedData) {
       fetchWrapped(false);
     }
-  };
+  }, [user?._id, wrappedData, wrappedLoading, fetchWrapped]);
+
+  useEffect(() => {
+    if (!isAuthenticated) return;
+    const params = new URLSearchParams(location.search);
+    if (params.get("wrapped") === "1") {
+      handleOpenWrapped();
+      navigate("/profile", { replace: true });
+    }
+  }, [isAuthenticated, location.search, handleOpenWrapped, navigate]);
 
   const prefetchWrappedBundle = () => {
     void import("../components/wrapped/WrappedModal");
@@ -292,74 +305,6 @@ export default function ProfilePage() {
 
   return (
     <div className="animate-fadeIn max-w-3xl mx-auto pb-12">
-      {/* 2026 Wrapped Entry Card — Exclusively on Profile Page, matching SoulSync colors */}
-      <motion.div
-        initial={{ opacity: 0, y: 10 }}
-        animate={{ opacity: 1, y: 0 }}
-        onClick={handleOpenWrapped}
-        onMouseEnter={prefetchWrappedBundle}
-        onFocus={prefetchWrappedBundle}
-        role="button"
-        tabIndex={0}
-        onKeyDown={(e) => {
-          if (e.key === "Enter" || e.key === " ") {
-            e.preventDefault();
-            handleOpenWrapped();
-          }
-        }}
-        className="group relative overflow-hidden rounded-[24px] sm:rounded-[32px] p-5 sm:p-6 md:p-7 border border-white/[0.08] hover:border-sp-green/35 bg-gradient-to-r from-sp-green/[0.09] via-white/[0.02] to-purple-500/[0.08] backdrop-blur-md cursor-pointer transition-all duration-300 mb-8"
-      >
-        {/* Ambient hover glow matching SoulSync green + purple */}
-        <div
-          className="pointer-events-none absolute -top-20 -right-14 w-64 h-64 rounded-full blur-3xl opacity-35 group-hover:opacity-75 transition-opacity duration-500"
-          style={{
-            background:
-              "radial-gradient(circle, rgba(29,185,84,0.22) 0%, rgba(168,85,247,0.18) 55%, transparent 100%)",
-          }}
-        />
-        <div
-          className="pointer-events-none absolute -bottom-20 -left-14 w-56 h-56 rounded-full blur-3xl opacity-0 group-hover:opacity-55 transition-opacity duration-500"
-          style={{
-            background:
-              "radial-gradient(circle, rgba(29,185,84,0.18) 0%, transparent 75%)",
-          }}
-        />
-
-        <div className="relative z-10 flex flex-col sm:flex-row sm:items-center justify-between gap-4 sm:gap-6">
-          <div className="space-y-1 min-w-0">
-            <div className="flex items-center gap-2">
-              <span className="w-1.5 h-1.5 rounded-full bg-sp-green shadow-[0_0_8px_#1db954]" />
-              <p className="font-mono text-[10px] sm:text-[11px] tracking-[0.2em] uppercase text-sp-green font-bold">
-                YEAR IN SOUND · 2026
-              </p>
-            </div>
-            <h2 className="font-serif text-2xl sm:text-3xl font-normal tracking-tight text-white leading-tight">
-              Your 2026 Wrapped
-            </h2>
-            <p className="text-xs text-white/50 truncate max-w-md">
-              {wrappedData?.hasData
-                ? `${wrappedData.insights?.totalHoursFormatted || `${wrappedData.totalMinutes.toLocaleString()} mins`} synced · ${wrappedData.listeningPersona.title}`
-                : "Top tracks, listening persona, and interactive 3D sonic orb."}
-            </p>
-          </div>
-
-          <button
-            type="button"
-            onClick={(e) => {
-              e.stopPropagation();
-              handleOpenWrapped();
-            }}
-            className="self-start sm:self-center inline-flex items-center gap-2 px-5 py-2.5 rounded-full bg-white hover:bg-white/90 text-black text-xs font-extrabold tracking-wide transition-all duration-200 group-hover:scale-[1.02] active:scale-[0.98] shrink-0"
-          >
-            <span>Explore 2026</span>
-            <ArrowUpRight
-              size={14}
-              className="transition-transform duration-200 group-hover:translate-x-0.5 group-hover:-translate-y-0.5"
-            />
-          </button>
-        </div>
-      </motion.div>
-
       {/* Profile Header Banner */}
       <div className="relative overflow-hidden rounded-[24px] sm:rounded-[32px] p-5 sm:p-6 md:p-8 border border-white/[0.06] bg-white/[0.01] backdrop-blur-md flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4 sm:gap-6 mb-8">
         <div className="absolute inset-0 bg-gradient-to-tr from-white/[0.01] to-transparent pointer-events-none" />
@@ -452,6 +397,79 @@ export default function ProfilePage() {
           </button>
         </div>
       </div>
+
+      {/* 2026 Wrapped Entry Card — Below Profile Header, Exclusively on Profile Page */}
+      <motion.div
+        initial={{ opacity: 0, y: 10 }}
+        animate={{ opacity: 1, y: 0 }}
+        onClick={handleOpenWrapped}
+        onMouseEnter={prefetchWrappedBundle}
+        onFocus={prefetchWrappedBundle}
+        role="button"
+        tabIndex={0}
+        onKeyDown={(e) => {
+          if (e.key === "Enter" || e.key === " ") {
+            e.preventDefault();
+            handleOpenWrapped();
+          }
+        }}
+        className="group relative overflow-hidden rounded-[24px] sm:rounded-[32px] p-5 sm:p-6 md:p-7 border border-white/[0.08] hover:border-sp-green/35 bg-gradient-to-r from-sp-green/[0.09] via-white/[0.02] to-purple-500/[0.08] backdrop-blur-md cursor-pointer transition-all duration-300 mb-8"
+      >
+        {/* Ambient hover glow matching SoulSync green + purple */}
+        <div
+          className="pointer-events-none absolute -top-20 -right-14 w-64 h-64 rounded-full blur-3xl opacity-35 group-hover:opacity-75 transition-opacity duration-500"
+          style={{
+            background:
+              "radial-gradient(circle, rgba(29,185,84,0.22) 0%, rgba(168,85,247,0.18) 55%, transparent 100%)",
+          }}
+        />
+        <div
+          className="pointer-events-none absolute -bottom-20 -left-14 w-56 h-56 rounded-full blur-3xl opacity-0 group-hover:opacity-55 transition-opacity duration-500"
+          style={{
+            background:
+              "radial-gradient(circle, rgba(29,185,84,0.18) 0%, transparent 75%)",
+          }}
+        />
+
+        <div className="relative z-10 flex flex-col sm:flex-row sm:items-center justify-between gap-4 sm:gap-6">
+          <div className="space-y-1 min-w-0">
+            <div className="flex items-center gap-2">
+              <span className="w-1.5 h-1.5 rounded-full bg-sp-green shadow-[0_0_8px_#1db954]" />
+              <p className="font-mono text-[10px] sm:text-[11px] tracking-[0.2em] uppercase text-sp-green font-bold">
+                YEAR IN SOUND · 2026
+              </p>
+              {wrappedUnseen && (
+                <span className="px-2 py-0.5 rounded-full bg-sp-green/20 border border-sp-green/40 font-mono text-[9px] font-bold tracking-wider text-sp-green uppercase">
+                  NEW
+                </span>
+              )}
+            </div>
+            <h2 className="font-serif text-2xl sm:text-3xl font-normal tracking-tight text-white leading-tight">
+              Your 2026 Wrapped
+            </h2>
+            <p className="text-xs text-white/50 truncate max-w-md">
+              {wrappedData?.hasData
+                ? `${wrappedData.insights?.totalHoursFormatted || `${wrappedData.totalMinutes.toLocaleString()} mins`} synced · ${wrappedData.listeningPersona.title}`
+                : "Top tracks, listening persona, and interactive 3D sonic orb."}
+            </p>
+          </div>
+
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              handleOpenWrapped();
+            }}
+            className="self-start sm:self-center inline-flex items-center gap-2 px-5 py-2.5 rounded-full bg-white hover:bg-white/90 text-black text-xs font-extrabold tracking-wide transition-all duration-200 group-hover:scale-[1.02] active:scale-[0.98] shrink-0"
+          >
+            <span>Explore 2026</span>
+            <ArrowUpRight
+              size={14}
+              className="transition-transform duration-200 group-hover:translate-x-0.5 group-hover:-translate-y-0.5"
+            />
+          </button>
+        </div>
+      </motion.div>
 
       {/* SoulSync Support Chat Card */}
       <div

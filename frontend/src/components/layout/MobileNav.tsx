@@ -3,11 +3,15 @@ import { Home, Library, Download, UserCircle } from "lucide-react";
 import { useDownloadStore } from "../../store/downloadStore";
 import { DuoButton } from "../../duo";
 import { useAnnouncements } from "../../hooks/useAnnouncements";
+import { useAuth } from "../../auth/AuthContext";
+import { useWrappedUnseen } from "../../utils/wrappedNotice";
 
 export const MobileNav = () => {
   const location = useLocation();
   const navigate = useNavigate();
   const { unreadCount } = useAnnouncements();
+  const { user } = useAuth();
+  const wrappedUnseen = useWrappedUnseen(user?._id);
 
   const view =
     location.pathname === "/"
@@ -96,7 +100,7 @@ export const MobileNav = () => {
         )}
         <div className="relative">
           <UserCircle size={19} strokeWidth={view === "profile" ? 2.5 : 1.8} />
-          {unreadCount > 0 && (
+          {(unreadCount > 0 || wrappedUnseen) && (
             <span className="absolute top-1 -right-0.5 z-20 flex h-2 w-2">
               <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-sp-green opacity-75" />
               <span className="relative inline-flex rounded-full h-2 w-2 bg-sp-green shadow-[0_0_8px_#1db954]" />
