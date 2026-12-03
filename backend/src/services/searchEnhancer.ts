@@ -210,14 +210,47 @@ const LANGUAGE_MAP: Record<string, string> = {
   malayalam: "Malayalam",
   mollywood: "Malayalam",
   punjabi: "Punjabi",
+  panjabi: "Punjabi",
   bengali: "Bengali",
   marathi: "Marathi",
   gujarati: "Gujarati",
   english: "English",
+  eng: "English",
+  hollywood: "English",
+  international: "English",
+  western: "English",
+  korean: "Korean",
+  kpop: "Korean",
+  spanish: "Spanish",
+  latin: "Spanish",
+  japanese: "Japanese",
   bhojpuri: "Bhojpuri",
   rajasthani: "Rajasthani",
   odia: "Odia",
   oriya: "Odia",
+};
+
+const GENRE_MAP: Record<string, string> = {
+  pop: "pop",
+  rock: "rock",
+  metal: "metal",
+  "hip hop": "hip hop",
+  hiphop: "hip hop",
+  rap: "rap",
+  edm: "edm",
+  electronic: "edm",
+  house: "edm",
+  techno: "edm",
+  phonk: "phonk",
+  rnb: "rnb",
+  "r&b": "rnb",
+  jazz: "jazz",
+  indie: "indie",
+  country: "country",
+  kpop: "kpop",
+  sufi: "sufi",
+  ghazal: "ghazal",
+  classical: "classical",
 };
 
 const JUNK_KEYWORDS = [
@@ -319,6 +352,7 @@ export type IntentType =
   | "movie_songs"
   | "mood_playlist"
   | "era_songs"
+  | "genre_songs"
   | "bgm_search"
   | "language_top"
   | "actor_songs"
@@ -340,6 +374,7 @@ export interface ParsedQuery {
     yearRange: [number, number] | null;
     mood: string | null;
     language: string | null;
+    genre: string | null;
     format: string | null; // 'bgm'|'remix'|'lofi' etc
     songName: string | null;
     isRecent: boolean;
@@ -349,16 +384,148 @@ export interface ParsedQuery {
   displayContext: string;
 }
 
-const MOOD_ANCHOR_QUERIES: Record<string, string[]> = {
-  sad: ["heartbreak sad songs", "arijit singh sad songs", "emotional sad songs", "channa mereya"],
-  romantic: ["best romantic love songs", "arijit singh romantic", "love melody songs"],
-  party: ["top party dance hits", "bollywood party songs", "club dance hits"],
-  chill: ["chill lofi hits", "acoustic chill songs", "late night vibes"],
-  workout: ["high energy workout songs", "gym motivation hits", "pump up songs"],
-  devotional: ["devotional bhakti songs", "peaceful devotional songs"],
+const MOOD_QUERIES_BY_LANG: Record<string, Record<string, string[]>> = {
+  english: {
+    sad: ["Lewis Capaldi Someone You Loved", "Billie Eilish lovely", "Adele Someone Like You", "Olivia Rodrigo drivers license"],
+    romantic: ["Ed Sheeran Perfect", "Bruno Mars Die With A Smile", "Taylor Swift Lover", "Stephen Sanchez Until I Found You"],
+    party: ["Dua Lipa Levitating", "The Weeknd Blinding Lights", "Mark Ronson Uptown Funk", "Calvin Harris Summer"],
+    chill: ["Billie Eilish BIRDS OF A FEATHER", "The Neighbourhood Sweater Weather", "Lana Del Rey Summertime Sadness", "Post Malone Circles"],
+    workout: ["Eminem Lose Yourself", "Imagine Dragons Believer", "The Weeknd Starboy", "Kanye West Stronger"],
+    drive: ["The Weeknd Blinding Lights", "Harry Styles As It Was", "The Kid LAROI STAY", "Miley Cyrus Flowers"],
+    happy: ["Sabrina Carpenter Espresso", "Pharrell Williams Happy", "Harry Styles Watermelon Sugar", "Dua Lipa Dance The Night"],
+    rain: ["Adele Set Fire to the Rain", "Coldplay Yellow", "Coldplay Fix You", "Bruno Mars Talking to the Moon"],
+  },
+  hindi: {
+    sad: ["arijit singh sad songs", "channa mereya", "agar tum saath ho", "tum hi ho"],
+    romantic: ["arijit singh romantic", "kesariya", "tum hi ho", "raataan lambiyan"],
+    party: ["bollywood party songs", "badshah hits", "yo yo honey singh hits", "apna time aayega"],
+    chill: ["arijit singh lofi", "ilahi", "kabira", "kun faya kun"],
+    workout: ["apna time aayega", "dangal title track", "ziddi dil", "bhaag milkha"],
+    drive: ["ilahi", "dil chahta hai", "safarnama", "khwabon ke parindey"],
+    happy: ["gallan goodiyaan", "badtameez dil", "kar gayi chull", "nashe si chadh gayi"],
+    rain: ["barish bollywood", "tip tip barsa paani", "rimjhim gire sawan", "kabhi jo baadal barse"],
+  },
+  tamil: {
+    sad: ["po nee po", "kanave kanave", "yuvan sad songs", "anirudh sad songs"],
+    romantic: ["munbe vaa", "vaseegara", "ennodu nee irundhaal", "hosanna"],
+    party: ["vaathi coming", "arabic kuthu", "naa ready", "rowdy baby"],
+    chill: ["new york nagaram", "netru aval irundhal", "thalli pogathey"],
+    workout: ["beast mode", "hukum", "badass leo", "vikram title track"],
+    drive: ["neethane", "life of ram", "katchi sera"],
+  },
+  telugu: {
+    sad: ["telugu sad songs", "em sandeham ledu", "arjun reddy sad"],
+    romantic: ["butta bomma", "samajavaragamana", "inkem inkem", "srivalli"],
+    party: ["pushpa pushpa", "oo antava", "ramuloo ramulaa", "naatu naatu"],
+    workout: ["dhruva title song", "bheemla nayak", "naatu naatu"],
+  },
+  punjabi: {
+    sad: ["b praak sad songs", "qismat", "filhaal"],
+    romantic: ["ap dhillon excuse", "diljit dosanjh lover", "tera ban jaunga"],
+    party: ["diljit dosanjh hits", "karan aujla hits", "ap dhillon hits", "brown munde"],
+    workout: ["sidhu moosewala hits", "shubh elevated", "karan aujla hits"],
+  },
 };
 
-export function parseQuery(raw: string): ParsedQuery {
+const LANGUAGE_TOP_SEEDS: Record<string, string[]> = {
+  english: [
+    "The Weeknd Blinding Lights",
+    "Ed Sheeran Shape of You",
+    "Sabrina Carpenter Espresso",
+    "Taylor Swift Cruel Summer",
+    "Bruno Mars Die With A Smile",
+    "Billie Eilish BIRDS OF A FEATHER",
+  ],
+  punjabi: [
+    "Diljit Dosanjh",
+    "Karan Aujla",
+    "AP Dhillon",
+    "Sidhu Moosewala",
+  ],
+  hindi: [
+    "Arijit Singh best songs",
+    "hindi trending songs",
+    "bollywood hits",
+    "Pritam hits",
+  ],
+  tamil: [
+    "Anirudh Ravichander hits",
+    "tamil trending songs",
+    "A.R. Rahman tamil",
+    "Sai Abhyankkar",
+  ],
+  telugu: [
+    "telugu trending songs",
+    "Devi Sri Prasad",
+    "S. Thaman telugu",
+    "Pushpa 2",
+  ],
+  malayalam: [
+    "malayalam trending songs",
+    "Sushin Shyam",
+    "Aavesham songs",
+    "Hesham Abdul Wahab",
+  ],
+  kannada: [
+    "kannada trending songs",
+    "KGF songs",
+    "Kantara songs",
+    "Arjun Janya",
+  ],
+  korean: ["BTS Dynamite", "BLACKPINK", "Jungkook Seven", "NewJeans Super Shy"],
+  spanish: ["Luis Fonsi Despacito", "Bad Bunny", "Rosalia", "Shakira hits"],
+};
+
+const GENRE_ANCHOR_QUERIES: Record<string, Record<string, string[]>> = {
+  pop: {
+    english: ["The Weeknd Blinding Lights", "Dua Lipa Levitating", "Taylor Swift Cruel Summer", "Sabrina Carpenter Espresso"],
+    hindi: ["bollywood pop hits", "Arijit Singh", "Armaan Malik", "Darshan Raval"],
+    default: ["Dua Lipa Levitating", "Sabrina Carpenter Espresso", "The Weeknd Blinding Lights", "Harry Styles As It Was"],
+  },
+  rock: {
+    english: ["Linkin Park In The End", "Queen Bohemian Rhapsody", "Imagine Dragons Believer", "Coldplay Yellow"],
+    hindi: ["rock on", "sadda haq", "nadaan parinde", "alvida metro"],
+    default: ["Linkin Park In The End", "Imagine Dragons Believer", "Queen Bohemian Rhapsody", "Coldplay Viva La Vida"],
+  },
+  "hip hop": {
+    english: ["Eminem Lose Yourself", "Kendrick Lamar HUMBLE", "Drake Gods Plan", "Travis Scott FEIN"],
+    hindi: ["DIVINE hits", "Seedhe Maut", "Raftaar", "KR$NA"],
+    default: ["Eminem Lose Yourself", "Kendrick Lamar HUMBLE", "Drake Gods Plan", "Travis Scott"],
+  },
+  rap: {
+    english: ["Eminem Lose Yourself", "Eminem Rap God", "Kendrick Lamar Not Like Us", "Travis Scott"],
+    hindi: ["DIVINE", "KR$NA", "Seedhe Maut", "Raftaar"],
+    default: ["Eminem Lose Yourself", "Kendrick Lamar HUMBLE", "Drake Gods Plan", "Eminem"],
+  },
+  edm: {
+    default: ["Alan Walker Faded", "The Chainsmokers Closer", "Avicii Wake Me Up", "Calvin Harris Summer"],
+  },
+  phonk: {
+    default: ["INTERWORLD METAMORPHOSIS", "Kordhell Murder In My Mind", "phonk drift"],
+  },
+  kpop: {
+    default: ["BTS Dynamite", "BLACKPINK Pink Venom", "Jungkook Seven", "KATSEYE Gabriela"],
+  },
+  lofi: {
+    english: ["lofi chill beats", "Billie Eilish ocean eyes", "Joji Slow Dancing in the Dark"],
+    hindi: ["hindi lofi", "arijit singh lofi", "kesariya lofi"],
+    default: ["lofi chill beats", "hindi lofi", "Joji Slow Dancing in the Dark"],
+  },
+  jazz: { default: ["Frank Sinatra Fly Me To The Moon", "Norah Jones", "Miles Davis"] },
+  metal: { default: ["Metallica Enter Sandman", "Linkin Park Numb", "System Of A Down Chop Suey"] },
+  indie: {
+    english: ["Arctic Monkeys Do I Wanna Know", "Tame Impala", "Vance Joy Riptide"],
+    hindi: ["Prateek Kuhad", "Anuv Jain", "When Chai Met Toast"],
+    default: ["Arctic Monkeys", "Anuv Jain", "Prateek Kuhad", "The Neighbourhood"],
+  },
+  rnb: { default: ["The Weeknd Die For You", "SZA Kill Bill", "Bruno Mars Leave The Door Open"] },
+  country: { default: ["Morgan Wallen", "Luke Combs", "Taylor Swift Love Story"] },
+  sufi: { default: ["Kun Faya Kun", "Tere Bina", "Nusrat Fateh Ali Khan", "Arziyan"] },
+  ghazal: { default: ["Jagjit Singh ghazals", "Mehdi Hassan", "Pankaj Udhas"] },
+  classical: { default: ["indian classical instrumental", "Pandit Ravi Shankar", "Zakir Hussain"] },
+};
+
+export function parseQuery(raw: string, preferredLang?: string): ParsedQuery {
   const originalQuery = raw.trim();
 
   // Run typo resilience and entity normalization
@@ -379,6 +546,7 @@ export function parseQuery(raw: string): ParsedQuery {
   let yearRange: [number, number] | null = null;
   let mood: string | null = null;
   let language: string | null = null;
+  let genre: string | null = null;
   let format: string | null = null;
   let isRecent: boolean = false;
   let actor: string | null = null;
@@ -464,10 +632,17 @@ export function parseQuery(raw: string): ParsedQuery {
     }
   }
 
-  // ── 3. Mood detection ──
+  // ── 3. Mood & Genre detection ──
   for (const [kw, m] of Object.entries(MOOD_MAP)) {
     if (words.includes(kw)) {
       mood = m;
+      break;
+    }
+  }
+  for (const [gKey, gVal] of Object.entries(GENRE_MAP)) {
+    const escaped = gKey.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    if (new RegExp(`\\b${escaped}\\b`, "i").test(lower)) {
+      genre = gVal;
       break;
     }
   }
@@ -548,6 +723,11 @@ export function parseQuery(raw: string): ParsedQuery {
     if (movie && movie.toLowerCase().includes(w)) return false;
     if (language && LANGUAGE_MAP[w]) return false;
     if (mood && MOOD_MAP[w]) return false;
+    if (genre && (GENRE_MAP[w] || genre.split(" ").includes(w))) return false;
+    if (yearRange && /^(60s|70s|80s|90s|2000s|2010s|2020s|old|classic|classics|retro)$/i.test(w)) {
+      return false;
+    }
+    if (year && w === String(year)) return false;
     if (BGM_KEYWORDS.includes(w)) return false;
     if (VERSION_KEYWORDS[w]) return false;
     if (
@@ -564,8 +744,24 @@ export function parseQuery(raw: string): ParsedQuery {
         "trending",
         "viral",
         "music",
+        "vibes",
+        "vibe",
+        "tunes",
+        "beats",
+        "tracks",
+        "track",
+        "playlist",
+        "mix",
+        "numbers",
+        "collections",
+        "collection",
+        "favorites",
+        "fav",
+        "all",
+        "time",
         "from",
         "movie",
+        "movies",
         "film",
         "that",
       ].includes(w)
@@ -586,6 +782,7 @@ export function parseQuery(raw: string): ParsedQuery {
   else if (actor) intent = "actor_songs";
   else if (mood && !songName) intent = "mood_playlist";
   else if (yearRange || year) intent = "era_songs";
+  else if (genre && !songName) intent = "genre_songs";
   else if (language && !songName) intent = "language_top";
   else if (songName) intent = "specific_song";
 
@@ -597,6 +794,8 @@ export function parseQuery(raw: string): ParsedQuery {
     "mood_playlist",
     "bgm_search",
     "language_top",
+    "era_songs",
+    "genre_songs",
   ].includes(intent);
 
   if (!isSemanticIntent) {
@@ -681,17 +880,94 @@ export function parseQuery(raw: string): ParsedQuery {
 
     case "mood_playlist":
       if (mood) {
-        const langLower = language ? language.toLowerCase() : "";
-        const anchors = MOOD_ANCHOR_QUERIES[mood] || [];
-        if (langLower) {
+        const langKey = (language || preferredLang || "").toLowerCase();
+        const langMoodSeeds = langKey
+          ? MOOD_QUERIES_BY_LANG[langKey]?.[mood]
+          : undefined;
+        if (langMoodSeeds && langMoodSeeds.length > 0) {
           expandedQueries.push(
-            `${langLower} ${mood} songs`,
-            `best ${langLower} ${mood} songs`,
+            ...langMoodSeeds,
+            `${langKey} ${mood} songs`,
+            `best ${langKey} ${mood} songs`,
+          );
+        } else {
+          // Balanced international + Hindi mix when user has no explicit/profile language
+          const enSeeds = MOOD_QUERIES_BY_LANG.english?.[mood]?.slice(0, 3) || [];
+          const hiSeeds = MOOD_QUERIES_BY_LANG.hindi?.[mood]?.slice(0, 2) || [];
+          expandedQueries.push(
+            ...enSeeds,
+            ...hiSeeds,
+            `${mood}${langKey ? ` ${langKey}` : ""} songs`,
           );
         }
-        expandedQueries.push(...anchors, `${mood}${langLower ? ` ${langLower}` : ""} playlist`);
       }
       break;
+
+    case "genre_songs":
+      if (genre) {
+        const langKey = (language || "").toLowerCase();
+        const genreByLang = GENRE_ANCHOR_QUERIES[genre];
+        const seeds =
+          (langKey && genreByLang?.[langKey]) || genreByLang?.default || [];
+        expandedQueries.push(
+          ...seeds,
+          `${langKey ? `${langKey} ` : ""}${genre} hits`.trim(),
+          `${langKey ? `${langKey} ` : ""}${genre} songs`.trim(),
+        );
+      }
+      break;
+
+    case "era_songs": {
+      const langKey = (language || preferredLang || "").toLowerCase();
+      const eraLabel = year
+        ? String(year)
+        : yearRange
+          ? `${yearRange[0]}s`
+          : "classic";
+      if (langKey === "english") {
+        if (yearRange?.[0] === 1990) {
+          expandedQueries.push(
+            "Backstreet Boys I Want It That Way",
+            "Nirvana Smells Like Teen Spirit",
+            "Celine Dion My Heart Will Go On",
+            "90s english hits",
+          );
+        } else if (yearRange?.[0] === 2000) {
+          expandedQueries.push(
+            "Linkin Park In The End",
+            "Coldplay Yellow",
+            "Eminem Lose Yourself",
+            "2000s english hits",
+          );
+        } else if (yearRange?.[0] === 1980) {
+          expandedQueries.push(
+            "Michael Jackson Billie Jean",
+            "a-ha Take On Me",
+            "Queen Bohemian Rhapsody",
+            "80s english hits",
+          );
+        } else {
+          expandedQueries.push(
+            `${eraLabel} english hits`,
+            `best ${eraLabel} english songs`,
+          );
+        }
+      } else if (langKey) {
+        expandedQueries.push(
+          `${eraLabel} ${langKey} hits`,
+          `best ${eraLabel} ${langKey} songs`,
+          `${langKey} classics`,
+        );
+      } else {
+        expandedQueries.push(
+          `${eraLabel} hits`,
+          `best ${eraLabel} songs`,
+          "Backstreet Boys I Want It That Way",
+          "90s bollywood hits",
+        );
+      }
+      break;
+    }
 
     case "bgm_search":
       const cleanBGM = lower
@@ -706,10 +982,12 @@ export function parseQuery(raw: string): ParsedQuery {
 
     case "language_top":
       if (language) {
+        const langKey = language.toLowerCase();
+        const seeds = LANGUAGE_TOP_SEEDS[langKey] || [];
         expandedQueries.push(
-          `${language.toLowerCase()} trending songs`,
-          `${language.toLowerCase()} top hits ${new Date().getFullYear()}`,
-          `best ${language.toLowerCase()} songs`,
+          ...seeds,
+          `${langKey} trending songs`,
+          `best ${langKey} songs`,
         );
       }
       break;
@@ -730,7 +1008,9 @@ export function parseQuery(raw: string): ParsedQuery {
   else if (movie) displayContext = `Official soundtrack for "${movie}"`;
   else if (artist) displayContext = `Top songs by ${artist}`;
   else if (actor) displayContext = `Movies & songs featuring ${actor}`;
-  else if (mood) displayContext = `${mood.toUpperCase()} playlist`;
+  else if (mood) displayContext = `${language ? `${language} ` : ""}${mood.toUpperCase()} playlist`;
+  else if (genre) displayContext = `${language ? `${language} ` : ""}${genre.toUpperCase()} hits`;
+  else if (language && intent === "language_top") displayContext = `Top ${language} hits`;
 
   return {
     originalQuery,
@@ -747,6 +1027,7 @@ export function parseQuery(raw: string): ParsedQuery {
       yearRange,
       mood,
       language,
+      genre,
       format,
       songName,
       isRecent,
@@ -870,10 +1151,17 @@ export function scoreSong(song: JioSaavnSong, parsed: ParsedQuery): ScoredSong {
 
   // ═══ LANGUAGE MATCHING ═══
   if (parsed.entities.language) {
+    const targetLang = parsed.entities.language.toLowerCase();
     const songLang = (song.language || "").toLowerCase();
-    if (songLang === parsed.entities.language.toLowerCase()) {
-      score += 25;
+    const isKpopAllowed =
+      parsed.entities.genre === "kpop" &&
+      (songLang === "korean" || songLang === "english");
+    if (songLang === targetLang || isKpopAllowed) {
+      score += 85;
       reasons.push("language");
+    } else if (songLang && songLang !== "unknown") {
+      score -= 220;
+      reasons.push("wrong_language_penalty");
     }
   }
 

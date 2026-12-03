@@ -36,6 +36,10 @@ export interface SearchIntentContext {
   mood?: string | null;
   format?: string | null;
   language?: string | null;
+  explicitLanguage?: string | null;
+  allowedLanguages?: string[];
+  genre?: string | null;
+  isInternationalQuery?: boolean;
   yearRange?: [number, number] | null;
   relatedMovies?: string[];
   relatedArtists?: string[];
@@ -179,8 +183,8 @@ function computeScore(
   // ── 6. ORIGINAL INDICATOR BONUS (+5 to +20 pts) ──────────────
   score += originalIndicatorBonus(title);
 
-  // ── 7. LANGUAGE PREFERENCE (0–15 pts) ────────────────────────
-  score += languageScore(lang, preferredLang || intentContext?.language?.toLowerCase());
+  // ── 7. LANGUAGE PREFERENCE (strict on explicit language queries) ────
+  score += languageScore(lang, preferredLang, intentContext);
 
   // ── 8. STREAM URL PRESENCE (0 or −40 pts) ────────────────────
   if (!song.streamUrl) score -= 40;
@@ -252,8 +256,12 @@ function computeScore(
     score -= 50;
   }
 
-  // ── 11. USER PERSONALIZATION BOOST (0–65 pts) ─────────────────
-  if (userContext) {
+  // ── 11. USER PERSONALIZATION BOOST (disabled when query explicitly targets another language/market) ─
+  const allowUserLocaleBoost =
+    !intentContext?.isInternationalQuery &&
+    (!intentContext?.explicitLanguage ||
+      intentContext.explicitLanguage === preferredLang);
+  if (userContext && allowUserLocaleBoost) {
     if (userContext.likedSongIds && song.id && userContext.likedSongIds.has(song.id)) {
       score += 25;
     }
@@ -390,10 +398,35 @@ function knownArtistBonus(songArtist: string, query: string): number {
 // ════════════════════════════════════════════════════════════════
 // FACTOR 7 — LANGUAGE PREFERENCE
 // ════════════════════════════════════════════════════════════════
-function languageScore(songLang: string, preferredLang?: string): number {
-  if (!preferredLang || !songLang) return 0;
-  if (songLang === preferredLang) return 15;
-  if (songLang === "english") return 5; // universally acceptable
+function languageScore(
+  songLang: string,
+  preferredLang?: string,
+  intentContext?: SearchIntentContext,
+): number {
+  const sLang = (songLang || "").toLowerCase();
+  const explicit =
+    intentContext?.explicitLanguage?.toLowerCase() ||
+    intentContext?.language?.toLowerCase();
+  const allowed = intentContext?.allowedLanguages?.length
+    ? new Set(intentContext.allowedLanguages.map((l) => l.toLowerCase()))
+    : explicit
+      ? new Set([explicit])
+      : null;
+
+  if (allowed && sLang) {
+    if (allowed.has(sLang)) return 95;
+    if (sLang !== "unknown") return -240;
+  }
+
+  if (intentContext?.isInternationalQuery && sLang) {
+    if (sLang === "english" || sLang === "korean" || sLang === "spanish") return 30;
+    // Do not penalize "instrumental" for international orchestral film scores (e.g. Hans Zimmer)
+    if (sLang !== "unknown" && sLang !== "instrumental") return -120;
+  }
+
+  if (!preferredLang || !sLang) return 0;
+  if (sLang === preferredLang) return 20;
+  if (sLang === "english") return 5;
   return 0;
 }
 

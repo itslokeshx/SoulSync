@@ -7,6 +7,7 @@ import {
   searchSongsHybrid,
   searchSongs,
   searchCatalogSongs,
+  getTopCatalogSongsByLanguages,
   searchAll,
   searchAlbums,
   searchArtists,
@@ -31,8 +32,10 @@ import {
   dedupSongs,
   buildSearchQueries,
   getKnownSongIds,
+  getKnownArtist,
   type RankedSong,
 } from "../services/searchRanker.js";
+import { MAJOR_INTERNATIONAL_ARTISTS } from "../services/scoringUtils.js";
 import { SoftAuthRequest, softAuth } from "../middleware/softAuth.js";
 import { getTasteProfile, getNextRecommendations } from "../services/recommendationEngine.js";
 import { User } from "../models/User.js";
@@ -51,7 +54,7 @@ router.get("/", softAuth, async (req: SoftAuthRequest, res: Response): Promise<v
   }
 
   const userId = req.userId;
-  const cacheKey = `search:v10:${q.toLowerCase()}:${lang}:${userId || "guest"}`;
+  const cacheKey = `search:v11:${q.toLowerCase()}:${lang}:${userId || "guest"}`;
   try {
     const hit = await redisGet(cacheKey);
     if (hit) {
@@ -70,9 +73,42 @@ router.get("/", softAuth, async (req: SoftAuthRequest, res: Response): Promise<v
   markUserQueryStart();
   try {
     const result = await cache.singleFlight(cacheKey, async () => {
-      const parsed = parseQuery(q);
+      const parsed = parseQuery(q, lang || undefined);
       const { queries, knownArtist } = buildSearchQueries(parsed.normalizedQuery || q);
       const effectiveArtist = knownArtist || parsed.entities.artist || null;
+
+      const queryLang = parsed.entities.language?.toLowerCase() || null;
+      const artistLower = (effectiveArtist || "").toLowerCase();
+      const isIntlArtist =
+        Boolean(artistLower) &&
+        MAJOR_INTERNATIONAL_ARTISTS.some((ka) => artistLower.includes(ka));
+      const isIntlGenre =
+        Boolean(parsed.entities.genre) &&
+        ["pop", "rock", "hip hop", "rap", "edm", "phonk", "rnb", "jazz", "metal", "indie", "country", "kpop"].includes(
+          parsed.entities.genre!,
+        ) &&
+        queryLang !== "hindi" &&
+        queryLang !== "tamil" &&
+        queryLang !== "telugu" &&
+        queryLang !== "punjabi";
+      const isInternationalQuery =
+        queryLang === "english" ||
+        queryLang === "korean" ||
+        queryLang === "spanish" ||
+        (parsed.intent === "director_songs" &&
+          parsed.entities.director === "Christopher Nolan") ||
+        isIntlArtist ||
+        isIntlGenre;
+      const explicitLang =
+        queryLang || (parsed.entities.genre === "kpop" ? "korean" : null);
+      const allowedLanguages =
+        parsed.entities.genre === "kpop"
+          ? ["korean", "english"]
+          : explicitLang
+            ? [explicitLang]
+            : [];
+      const profilePrefLang =
+        explicitLang || isInternationalQuery ? undefined : lang || undefined;
 
       const isSemanticIntent = [
         "director_songs",
@@ -82,21 +118,13 @@ router.get("/", softAuth, async (req: SoftAuthRequest, res: Response): Promise<v
         "bgm_search",
         "language_top",
         "era_songs",
+        "genre_songs",
       ].includes(parsed.intent);
-
-      // Build deduplicated query list prioritizing semantic expansions when applicable
-      const langMoodBoost =
-        parsed.intent === "mood_playlist" &&
-        lang &&
-        !parsed.entities.language &&
-        parsed.entities.mood
-          ? [`${lang} ${parsed.entities.mood} songs`, `best ${lang} ${parsed.entities.mood} songs`]
-          : [];
 
       const combinedQueries = Array.from(
         new Set(
           (isSemanticIntent
-            ? [...langMoodBoost, ...parsed.expandedQueries, ...queries]
+            ? [...parsed.expandedQueries, ...queries]
             : [...queries, ...parsed.expandedQueries]
           )
             .map((s) => s.trim())
@@ -104,7 +132,7 @@ router.get("/", softAuth, async (req: SoftAuthRequest, res: Response): Promise<v
         ),
       );
       const primaryQuery = combinedQueries[0] || q;
-      const fallbackQueries = combinedQueries.slice(1, 4);
+      const fallbackQueries = combinedQueries.slice(1, isSemanticIntent ? 5 : 4);
 
       // Phase 0: Inject verified IDs across original query, normalized query, & resolved entities
       const pinnedIds = Array.from(
@@ -125,10 +153,19 @@ router.get("/", softAuth, async (req: SoftAuthRequest, res: Response): Promise<v
       const artistSearchTarget =
         parsed.entities.artist ||
         parsed.entities.relatedArtists?.[0] ||
-        (isSemanticIntent ? primaryQuery : q);
+        parsed.entities.movie ||
+        q;
       const catalogQueries = isSemanticIntent
         ? combinedQueries.slice(0, 4)
         : [q, parsed.normalizedQuery, primaryQuery, ...fallbackQueries];
+      const topCatalogLangs =
+        parsed.intent === "language_top"
+          ? allowedLanguages.length > 0
+            ? allowedLanguages
+            : profilePrefLang
+              ? [profilePrefLang]
+              : []
+          : [];
 
       // Phase 1: all upstream + local SongCatalog sources in parallel
       const [
@@ -136,6 +173,7 @@ router.get("/", softAuth, async (req: SoftAuthRequest, res: Response): Promise<v
         hybridRes,
         fallbackRes,
         catalogRes,
+        topLangCatalogRes,
         allRes,
         artistRes,
         directAlbumRes,
@@ -146,6 +184,9 @@ router.get("/", softAuth, async (req: SoftAuthRequest, res: Response): Promise<v
           ? Promise.allSettled(fallbackQueries.map((fq) => searchSongs(fq, 30)))
           : Promise.resolve([]),
         searchCatalogSongs(catalogQueries, 35),
+        topCatalogLangs.length > 0
+          ? getTopCatalogSongsByLanguages(topCatalogLangs, 35)
+          : Promise.resolve([]),
         searchAll(entityQueryTarget),
         searchArtists(artistSearchTarget, 8),
         searchAlbums(parsed.entities.movie || entityQueryTarget, 50),
@@ -164,6 +205,7 @@ router.get("/", softAuth, async (req: SoftAuthRequest, res: Response): Promise<v
       };
 
       if (pinnedRes.status === "fulfilled") addSongs(pinnedRes.value);
+      if (topLangCatalogRes.status === "fulfilled") addSongs(topLangCatalogRes.value);
       if (catalogRes.status === "fulfilled") addSongs(catalogRes.value);
       if (hybridRes.status === "fulfilled") addSongs(hybridRes.value);
       if (fallbackRes.status === "fulfilled") {
@@ -381,13 +423,13 @@ router.get("/", softAuth, async (req: SoftAuthRequest, res: Response): Promise<v
         } catch {}
       }
 
-      const effectiveLang = lang || parsed.entities.language?.toLowerCase() || undefined;
+      const effectiveLang = explicitLang || profilePrefLang;
       const normalized = normalizeSongsToCanonical(rawSongs);
       const deduped = dedupSongs(normalized as RankedSong[], effectiveLang) as Song[];
       const ranked = rankSongs(
         deduped as RankedSong[],
         parsed.normalizedQuery || q,
-        effectiveLang,
+        profilePrefLang,
         effectiveArtist ?? undefined,
         userContext,
         {
@@ -398,13 +440,26 @@ router.get("/", softAuth, async (req: SoftAuthRequest, res: Response): Promise<v
           mood: parsed.entities.mood,
           format: parsed.entities.format,
           language: parsed.entities.language,
+          explicitLanguage: explicitLang,
+          allowedLanguages,
+          genre: parsed.entities.genre,
+          isInternationalQuery,
           yearRange: parsed.entities.yearRange,
           relatedMovies: parsed.entities.relatedMovies,
           relatedArtists: parsed.entities.relatedArtists,
         },
       ) as Song[];
+
+      // Strictly exclude off-language tracks when user requested a specific language and enough matches exist
+      const allowedSet = new Set(allowedLanguages);
+      const langFiltered =
+        allowedSet.size > 0
+          ? ranked.filter((s) => allowedSet.has((s.language || "").toLowerCase()))
+          : [];
+      const finalRanked = langFiltered.length >= 6 ? langFiltered : ranked;
+
       // Cache the full ranked pool (up to 100) so any future request can get its own limit
-      const allSongs = ranked.slice(0, 100);
+      const allSongs = finalRanked.slice(0, 100);
       const songs = allSongs.slice(0, limit);
 
       const relatedSearches = generateRelatedSearches(
@@ -542,18 +597,47 @@ router.get("/suggestions", async (req: any, res: Response): Promise<void> => {
       return;
     }
 
-    const cacheKey = `suggest:v4:${q.toLowerCase()}`;
+    const cacheKey = `suggest:v6:${q.toLowerCase()}`;
     const payload = await cache.getOrSet(
       cacheKey,
       30,
       async () => {
-        const pinnedIds = getKnownSongIds(q).slice(0, 3);
-        const [pinnedRes, catalogRes, songsRes, artistsRes] = await Promise.allSettled([
-          pinnedIds.length > 0 ? fetchSongsByIds(pinnedIds) : Promise.resolve([]),
-          searchCatalogSongs([q], 8),
-          searchSongs(q, 8),
-          searchArtists(q, 5),
-        ]);
+        const parsedSuggest = parseQuery(q);
+        const isSemanticSuggest = [
+          "language_top",
+          "mood_playlist",
+          "genre_songs",
+          "era_songs",
+          "director_songs",
+        ].includes(parsedSuggest.intent);
+        const primaryTerm = isSemanticSuggest
+          ? parsedSuggest.expandedQueries[0] || parsedSuggest.normalizedQuery || q
+          : parsedSuggest.normalizedQuery || q;
+        const searchTerms = Array.from(
+          new Set(
+            isSemanticSuggest
+              ? parsedSuggest.expandedQueries.slice(0, 3)
+              : [primaryTerm, q].filter(Boolean),
+          ),
+        );
+        const knownArtistForSong = getKnownArtist(primaryTerm);
+        const artistTarget = parsedSuggest.entities.artist || knownArtistForSong;
+        const pinnedIds = Array.from(
+          new Set([...getKnownSongIds(primaryTerm), ...getKnownSongIds(q)]),
+        ).slice(0, 3);
+        const suggestLang = parsedSuggest.entities.language?.toLowerCase();
+        const [pinnedRes, catalogRes, topLangRes, songsRes, artistsRes] =
+          await Promise.allSettled([
+            pinnedIds.length > 0 ? fetchSongsByIds(pinnedIds) : Promise.resolve([]),
+            searchCatalogSongs(searchTerms, 8),
+            parsedSuggest.intent === "language_top" && suggestLang
+              ? getTopCatalogSongsByLanguages([suggestLang], 8)
+              : Promise.resolve([]),
+            searchSongs(primaryTerm, 8),
+            !isSemanticSuggest || artistTarget
+              ? searchArtists(artistTarget || primaryTerm, 5)
+              : Promise.resolve([]),
+          ]);
 
         const suggestions: any[] = [];
 
@@ -586,13 +670,24 @@ router.get("/suggestions", async (req: any, res: Response): Promise<void> => {
           }
         };
         if (pinnedRes.status === "fulfilled") pushSongs(pinnedRes.value);
+        if (topLangRes.status === "fulfilled") pushSongs(topLangRes.value);
         if (catalogRes.status === "fulfilled") pushSongs(catalogRes.value);
         if (songsRes.status === "fulfilled") pushSongs(songsRes.value as any[]);
 
         const normalized = normalizeSongsToCanonical(candidateSongs);
         const cleanRanked = rankSongs(
-          dedupSongs(normalized as RankedSong[]),
-          q,
+          dedupSongs(normalized as RankedSong[], suggestLang),
+          primaryTerm,
+          suggestLang,
+          artistTarget || undefined,
+          undefined,
+          {
+            intent: parsedSuggest.intent,
+            language: parsedSuggest.entities.language,
+            explicitLanguage: suggestLang || null,
+            relatedMovies: parsedSuggest.entities.relatedMovies,
+            relatedArtists: parsedSuggest.entities.relatedArtists,
+          },
         ) as Song[];
 
         for (const s of cleanRanked.slice(0, 4)) {

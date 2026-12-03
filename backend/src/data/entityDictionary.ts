@@ -227,6 +227,15 @@ export const EXTENDED_PHONETIC_MAP: Record<string, string> = {
   telugusongs: "telugu songs",
   punjabisongs: "punjabi songs",
   englishsongs: "english songs",
+  engilsh: "english",
+  englsh: "english",
+  engish: "english",
+  punjbi: "punjabi",
+  "k-pop": "kpop",
+  "hip-hop": "hip hop",
+  "r&b": "rnb",
+  rocksongs: "rock songs",
+  popsongs: "pop songs",
   // Natural language aliases
   "nolan movie": "christopher nolan soundtrack",
   "nolan new movie": "christopher nolan the odyssey",
@@ -271,6 +280,26 @@ export function computeEditDistance(a: string, b: string): number {
   return matrix[b.length][a.length];
 }
 
+const SAFE_MUSIC_WORDS = new Set([
+  "english", "hindi", "tamil", "telugu", "malayalam", "kannada", "punjabi", "bengali",
+  "marathi", "gujarati", "bhojpuri", "rajasthani", "odia", "korean", "spanish", "japanese",
+  "latin", "bollywood", "kollywood", "tollywood", "mollywood", "sandalwood", "hollywood",
+  "sad", "happy", "love", "romantic", "romance", "party", "dance", "club", "chill",
+  "relax", "calm", "peaceful", "lofi", "workout", "gym", "motivation", "motivational",
+  "devotional", "bhakti", "drive", "road", "travel", "rain", "monsoon", "sleep", "study",
+  "pop", "rock", "jazz", "metal", "indie", "folk", "blues", "soul", "country", "phonk",
+  "edm", "kpop", "jpop", "hip", "hop", "rap", "rnb", "sufi", "ghazal", "classical",
+  "vibes", "vibe", "tunes", "beats", "tracks", "playlist", "mix", "mashup", "remix",
+  "acoustic", "unplugged", "cover", "live", "slowed", "reverb", "instrumental", "bgm",
+  "theme", "ost", "score", "soundtrack", "best", "top", "hit", "hits", "song", "songs",
+  "music", "latest", "new", "recent", "trending", "viral", "classic", "classics", "retro",
+  "old", "album", "artist", "movie", "movies", "film", "night", "morning", "evening",
+  "midnight", "summer", "winter", "alone", "broken", "heart", "heartbreak", "memories",
+  "guitar", "piano", "world", "light", "lights", "dark", "stars", "forever", "always",
+  "young", "baby", "girls", "boys", "time", "life", "eyes", "fire", "water", "home",
+  "angel", "angels", "golden", "blue", "black", "white", "sweet", "crazy",
+]);
+
 /**
  * Correct typos using phonetic map + word-boundary matching + edit distance against known vocabulary
  */
@@ -300,8 +329,8 @@ export function correctTypoEnhanced(query: string): string {
     "grande", "coldplay", "eminem", "imagine", "dragons", "chainsmokers",
     "odyssey", "hukum", "katchi", "illuminati", "pushpa", "coolie", "jailer",
     "rajinikanth", "nolan", "oppenheimer", "interstellar", "inception",
-    "aavesham", "kesariya", "chaleya", "blinding", "lights", "starboy", "shape",
-    "perfect", "espresso", "believer", "faded", "closer", "despacito", "flowers",
+    "aavesham", "kesariya", "chaleya", "blinding", "starboy", "espresso",
+    "believer", "faded", "closer", "despacito", "flowers", "english", "punjabi",
     "diljit", "dosanjh", "badshah", "lokesh", "atlee", "pritam", "thaman",
     "yuvan", "harris", "sushin", "sid", "sriram", "prabhas", "vijay", "ajith",
   ];
@@ -311,14 +340,16 @@ export function correctTypoEnhanced(query: string): string {
 
   const correctedWords = words.map((word) => {
     if (word.length <= 3) return word;
-    if (vocab.includes(word)) return word;
+    if (SAFE_MUSIC_WORDS.has(word) || vocab.includes(word)) return word;
 
     let bestTarget = word;
     let bestDist = Infinity;
     for (const target of vocab) {
       if (Math.abs(word.length - target.length) <= 2) {
         const dist = computeEditDistance(word, target);
-        const maxAllowed = word.length >= 6 ? 2 : 1;
+        // Require matching first letter or long token (>=8 chars) before allowing edit distance 2
+        const maxAllowed =
+          word.length >= 8 || (word.length >= 6 && word[0] === target[0]) ? 2 : 1;
         if (dist <= maxAllowed && dist < bestDist) {
           bestDist = dist;
           bestTarget = target;

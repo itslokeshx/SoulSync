@@ -12,9 +12,14 @@ export const MAJOR_INTERNATIONAL_ARTISTS = [
   "ed sheeran", "taylor swift", "drake", "the weeknd", "billie eilish", "ariana grande",
   "post malone", "eminem", "rihanna", "beyonce", "justin bieber", "dua lipa", "bad bunny",
   "harry styles", "olivia rodrigo", "weeknd", "sheeran", "swift", "eilish", "coldplay",
-  "adele", "bruno mars", "charlie puth", "selena gomez", "the chainsmokers", "imagine dragons",
-  "maroon 5", "sia", "sam smith", "lewis capaldi", "sabrina carpenter", "tate mcrae", "billie",
-  "swift", "bieber", "grande"
+  "adele", "bruno mars", "charlie puth", "selena gomez", "shawn mendes", "the chainsmokers",
+  "imagine dragons", "maroon 5", "sia", "sam smith", "lewis capaldi", "sabrina carpenter",
+  "tate mcrae", "doja cat", "lana del rey", "kanye west", "kendrick lamar", "travis scott",
+  "sza", "chappell roan", "gracie abrams", "hozier", "bts", "blackpink", "jungkook",
+  "linkin park", "nirvana", "queen", "michael jackson", "david guetta", "calvin harris",
+  "alan walker", "kygo", "dj snake", "onerepublic", "one direction", "twenty one pilots",
+  "katy perry", "lady gaga", "miley cyrus", "ellie goulding", "stephen sanchez",
+  "arctic monkeys", "the neighbourhood", "cigarettes after sex", "bieber", "grande", "billie",
 ];
 
 // Major Indian / Tamil / Hindi / Telugu / Punjabi artists
@@ -183,6 +188,10 @@ export const BLACKLISTED_LABELS = [
   "8-bit arcade",
   "arcade player",
   "stillsilent",
+  "geek music",
+  "imperial orchestra",
+  "l'orchestra cinematique",
+  "cinematic tribute",
   "teardrops in the distance",
   "enmity nyhc",
   "sound tower",

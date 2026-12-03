@@ -295,7 +295,7 @@ export function useSearch() {
       console.error("Search error:", err);
       setState("error");
     }
-  }, []);
+  }, [preferredLang]);
 
   useEffect(() => {
     doSearch(debouncedQuery);
