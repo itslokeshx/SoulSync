@@ -40,13 +40,13 @@ export function AnnouncementModal() {
     if (window.history.state?.modal === "announcement") {
       window.history.back();
     }
-    const route = activeModalAnnouncement.ctaRoute;
+    const route = activeModalAnnouncement.ctaRoute?.trim();
     if (route) {
-      if (route.startsWith("http://") || route.startsWith("https://")) {
+      if (/^https?:\/\//i.test(route)) {
         openUpdateLink(route);
       } else {
         setTimeout(() => {
-          navigate(route);
+          navigate(route.startsWith("/") ? route : `/${route}`);
         }, 50);
       }
     }

@@ -295,18 +295,14 @@ export default function AdminPanel() {
   };
 
   // Announcement Handlers
-  const getPushValidationError = (title: string, body: string, route?: string): string | null => {
+  const getPushValidationError = (title: string, body: string): string | null => {
     const cleanTitle = title.trim();
     const cleanBody = body.trim();
-    const cleanRoute = route?.trim();
     if (!cleanTitle || cleanTitle.length > 100) {
       return "Push title must be between 1 and 100 characters.";
     }
     if (!cleanBody || cleanBody.length > 300) {
       return "Push body must be between 1 and 300 characters.";
-    }
-    if (cleanRoute && !cleanRoute.startsWith("/")) {
-      return "Push route must start with '/'.";
     }
     return null;
   };
@@ -320,7 +316,7 @@ export default function AdminPanel() {
 
     const willSendPush = !editingAnnId && sendPushOnCreate;
     if (willSendPush) {
-      const pushErr = getPushValidationError(annForm.title, annForm.body, annForm.ctaRoute);
+      const pushErr = getPushValidationError(annForm.title, annForm.body);
       if (pushErr) {
         toast.error(pushErr);
         return;
@@ -381,7 +377,7 @@ export default function AdminPanel() {
   };
 
   const handlePushExistingAnnouncement = async (ann: any) => {
-    const pushErr = getPushValidationError(ann.title || "", ann.body || "", ann.ctaRoute);
+    const pushErr = getPushValidationError(ann.title || "", ann.body || "");
     if (pushErr) {
       toast.error(pushErr);
       return;

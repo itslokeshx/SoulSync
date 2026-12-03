@@ -8,8 +8,11 @@ let pendingRoute: string | null = null;
 function sanitizeRoute(raw: unknown): string | null {
   if (typeof raw !== "string") return null;
   const trimmed = raw.trim();
-  if (!trimmed || !trimmed.startsWith("/")) return null;
-  return trimmed;
+  if (!trimmed) return null;
+  if (/^(javascript|data|vbscript):/i.test(trimmed)) return null;
+  if (/^https?:\/\//i.test(trimmed)) return trimmed;
+  if (/^[a-z][a-z0-9+.-]*:/i.test(trimmed)) return null;
+  return trimmed.startsWith("/") ? trimmed : `/${trimmed}`;
 }
 
 function dispatchPushNavigation(route: string) {

@@ -101,21 +101,29 @@ function AppRouter() {
   useEffect(() => {
     if (!Capacitor.isNativePlatform()) return;
 
-    const handlePushNavigate = (e: Event) => {
-      const route = (e as CustomEvent<{ route?: string }>).detail?.route;
-      if (route && route.startsWith("/")) {
-        navigate(route);
+    const openPushTarget = (rawRoute?: string | null) => {
+      const target = rawRoute?.trim();
+      if (!target) return;
+      if (/^https?:\/\//i.test(target)) {
+        import("./components/UpdatePopup")
+          .then(({ openUpdateLink }) => openUpdateLink(target))
+          .catch(() => {
+            window.open(target, "_blank", "noopener,noreferrer");
+          });
+        return;
       }
+      navigate(target.startsWith("/") ? target : `/${target}`);
+    };
+
+    const handlePushNavigate = (e: Event) => {
+      openPushTarget((e as CustomEvent<{ route?: string }>).detail?.route);
     };
 
     window.addEventListener("soulsync:push_navigate", handlePushNavigate);
 
     import("./capacitor/pushAnnouncements")
       .then(({ consumePendingPushRoute }) => {
-        const pending = consumePendingPushRoute();
-        if (pending && pending.startsWith("/")) {
-          navigate(pending);
-        }
+        openPushTarget(consumePendingPushRoute());
       })
       .catch(() => {});
 

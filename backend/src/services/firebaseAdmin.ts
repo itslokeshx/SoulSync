@@ -78,8 +78,8 @@ export function validateAnnouncementPushPayload(
   if (body.length < 1 || body.length > 300) {
     return { valid: false, error: "Body must be between 1 and 300 characters." };
   }
-  if (rawRoute && (!rawRoute.startsWith("/") || rawRoute.length > 120)) {
-    return { valid: false, error: "Optional route must be an app path starting with '/'." };
+  if (rawRoute && rawRoute.length > 500) {
+    return { valid: false, error: "Optional route must be 500 characters or fewer." };
   }
 
   return {

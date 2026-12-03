@@ -127,7 +127,7 @@ router.post("/admin", adminAuthMiddleware, async (req: Request, res: Response): 
       const candidateRoute =
         typeof pushRoute === "string" && pushRoute.trim()
           ? pushRoute.trim()
-          : typeof ctaRoute === "string" && ctaRoute.trim().startsWith("/")
+          : typeof ctaRoute === "string" && ctaRoute.trim()
             ? ctaRoute.trim()
             : undefined;
       pushValidation = validateAnnouncementPushPayload({
