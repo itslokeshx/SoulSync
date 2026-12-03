@@ -675,6 +675,20 @@ export async function searchCatalogSongs(
           .sort({ score: { $meta: "textScore" }, playCount: -1 })
           .limit(limit)
           .lean();
+        // Prefer title/artist matches over compilation-album-only matches
+        textDocs.sort((a: any, b: any) => {
+          const aHit = meaningfulTokens.some((t) =>
+            `${a?.name || ""} ${a?.primaryArtists || ""}`.toLowerCase().includes(t),
+          )
+            ? 1
+            : 0;
+          const bHit = meaningfulTokens.some((t) =>
+            `${b?.name || ""} ${b?.primaryArtists || ""}`.toLowerCase().includes(t),
+          )
+            ? 1
+            : 0;
+          return bHit - aHit;
+        });
         for (const doc of textDocs) {
           if (doc?.songId && !seenIds.has(doc.songId)) {
             seenIds.add(doc.songId);
@@ -686,31 +700,35 @@ export async function searchCatalogSongs(
       // $text index may still be building on first boot; fall through to regex fallback
     }
 
-    // 2. Multi-token AND regex lookup across up to 3 clean queries
-    for (const qItem of cleanQueries.slice(0, 3)) {
-      if (collectedDocs.length >= Math.min(limit, 15)) break;
-      const tokens = qItem
-        .toLowerCase()
-        .split(/\s+/)
-        .filter((t) => t.length >= 2 && !CATALOG_STOPWORDS.has(t))
-        .map((t) => t.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"))
-        .slice(0, 4);
+    // 2. Multi-token AND regex lookup prioritizing title/artist first, album only as fallback
+    for (const includeAlbum of [false, true]) {
+      if (includeAlbum && collectedDocs.length >= 8) break;
+      for (const qItem of cleanQueries.slice(0, 3)) {
+        if (collectedDocs.length >= Math.min(limit, 15)) break;
+        const tokens = qItem
+          .toLowerCase()
+          .split(/\s+/)
+          .filter((t) => t.length >= 2 && !CATALOG_STOPWORDS.has(t))
+          .map((t) => t.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"))
+          .slice(0, 4);
 
-      if (tokens.length === 0) continue;
-      const andConditions = tokens.map((tok) => {
-        // Short tokens require word boundary so "sad" never matches "Sadi Gali" or "Sadka"
-        const rx =
-          tok.length <= 4 ? new RegExp(`\\b${tok}\\b`, "i") : new RegExp(tok, "i");
-        return { $or: [{ name: rx }, { primaryArtists: rx }, { album: rx }] };
-      });
-      const regexDocs = await SongCatalog.find({ $and: andConditions })
-        .sort({ playCount: -1 })
-        .limit(limit)
-        .lean();
-      for (const doc of regexDocs) {
-        if (doc?.songId && !seenIds.has(doc.songId)) {
-          seenIds.add(doc.songId);
-          collectedDocs.push(doc);
+        if (tokens.length === 0) continue;
+        const andConditions = tokens.map((tok) => {
+          const rx =
+            tok.length <= 4 ? new RegExp(`\\b${tok}\\b`, "i") : new RegExp(tok, "i");
+          return includeAlbum
+            ? { $or: [{ name: rx }, { primaryArtists: rx }, { album: rx }] }
+            : { $or: [{ name: rx }, { primaryArtists: rx }] };
+        });
+        const regexDocs = await SongCatalog.find({ $and: andConditions })
+          .sort({ playCount: -1 })
+          .limit(limit)
+          .lean();
+        for (const doc of regexDocs) {
+          if (doc?.songId && !seenIds.has(doc.songId)) {
+            seenIds.add(doc.songId);
+            collectedDocs.push(doc);
+          }
         }
       }
     }

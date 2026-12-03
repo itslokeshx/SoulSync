@@ -43,6 +43,8 @@ export interface SearchIntentContext {
   yearRange?: [number, number] | null;
   relatedMovies?: string[];
   relatedArtists?: string[];
+  upstreamRankMap?: Map<string, number>;
+  pinnedIdSet?: Set<string>;
 }
 
 export interface UserPersonalizationContext {
@@ -171,11 +173,37 @@ function computeScore(
     score -= 25;
   }
 
-  // ── 3. TITLE MATCH SCORE (0–60 pts) ──────────────────────────
-  score += titleMatchScore(title, qTitle);
+  // ── 3. TITLE MATCH SCORE (0–180 pts) — Dominant signal for title queries ──
+  const titlePts = titleMatchScore(title, qTitle);
+  score += titlePts;
 
   // ── 4. ARTIST MATCH BONUS (0–25 pts) ─────────────────────────
-  score += artistMatchScore(artist, q);
+  const artistPts = artistMatchScore(artist, q);
+  score += artistPts;
+
+  // Gate off-topic compilation/playlist tracks (zero title & zero artist overlap) when user searched a specific song title
+  const isSpecificTitleQuery =
+    (!intentContext?.intent ||
+      intentContext.intent === "specific_song" ||
+      intentContext.intent === "mixed") &&
+    !knownArtist &&
+    !intentContext?.movie &&
+    !intentContext?.director &&
+    !intentContext?.actor;
+  const isOffTopicForTitleQuery =
+    isSpecificTitleQuery && titlePts === 0 && artistPts === 0;
+  if (isOffTopicForTitleQuery) {
+    score -= 220;
+  }
+
+  // Upstream search relevance tiebreaker for direct exact-query top hits (e.g. JioSaavn viral rank #1/#2)
+  const upstreamIdx = song.id ? intentContext?.upstreamRankMap?.get(song.id) : undefined;
+  if (upstreamIdx !== undefined && titlePts > 0) {
+    score += Math.max(0, 36 - upstreamIdx * 6);
+  }
+  if (song.id && intentContext?.pinnedIdSet?.has(song.id)) {
+    score += 45;
+  }
 
   // ── 5. KNOWN ARTIST AUTHORITY (0–30 pts) ─────────────────────
   score += knownArtPts;
@@ -184,7 +212,9 @@ function computeScore(
   score += originalIndicatorBonus(title);
 
   // ── 7. LANGUAGE PREFERENCE (strict on explicit language queries) ────
-  score += languageScore(lang, preferredLang, intentContext);
+  if (!isOffTopicForTitleQuery) {
+    score += languageScore(lang, preferredLang, intentContext);
+  }
 
   // ── 8. STREAM URL PRESENCE (0 or −40 pts) ────────────────────
   if (!song.streamUrl) score -= 40;
@@ -256,8 +286,9 @@ function computeScore(
     score -= 50;
   }
 
-  // ── 11. USER PERSONALIZATION BOOST (disabled when query explicitly targets another language/market) ─
+  // ── 11. USER PERSONALIZATION BOOST (disabled on off-topic compilations or foreign explicit-language searches) ─
   const allowUserLocaleBoost =
+    !isOffTopicForTitleQuery &&
     !intentContext?.isInternationalQuery &&
     (!intentContext?.explicitLanguage ||
       intentContext.explicitLanguage === preferredLang);
@@ -324,10 +355,13 @@ function titleMatchScore(title: string, query: string): number {
     .replace(/full song/gi, "")
     .trim();
 
-  if (cleanTitle === query) return 60; // exact match
+  if (cleanTitle === query) return 180; // exact match dominates non-title signals
+  if (cleanTitle.replace(/\s+/g, "") === query.replace(/\s+/g, "")) {
+    return 120; // spacing variant (e.g. "Ever Green" vs "Evergreen")
+  }
   if (matchesWordSafely(cleanTitle, query)) {
-    if (cleanTitle.startsWith(query)) return 50; // starts with query
-    return 40; // contains exact phrase on word boundary
+    if (cleanTitle.startsWith(query)) return 110; // starts with query
+    return 85; // contains exact phrase on word boundary
   }
 
   // Word-level matching: how many meaningful query words appear in title?
@@ -337,10 +371,10 @@ function titleMatchScore(title: string, query: string): number {
   const matches = qWords.filter((w) => matchesWordSafely(cleanTitle, w));
   const ratio = qWords.length > 0 ? matches.length / qWords.length : 0;
 
-  if (ratio === 1) return 30; // all words match (different order)
-  if (ratio >= 0.75) return 20; // 75%+ words match
-  if (ratio >= 0.5) return 10; // 50%+ words match
-  if (ratio >= 0.25) return 3; // some words match
+  if (ratio === 1) return 60; // all words match (different order)
+  if (ratio >= 0.75) return 35; // 75%+ words match
+  if (ratio >= 0.5) return 15; // 50%+ words match
+  if (ratio >= 0.25) return 4; // some words match
   return 0;
 }
 
@@ -673,6 +707,8 @@ export const KNOWN_SONG_IDS: Record<string, string[]> = {
   "night changes": ["_J5iTI6U"],
   "drivers license": ["xkoVQ_D_"],
   "until i found you": ["gJgT-Dhm"],
+  evergreen: ["l4X55zqD"],
+  "richy mitch": ["l4X55zqD"],
   interstellar: ["zE7xkeuM"],
   oppenheimer: ["tKdsP4At"],
   "the weeknd": ["pizXlfUB", "Paem2Kf1", "XaFAVKX2", "9q41tYDn"],
@@ -751,13 +787,9 @@ export function buildSearchQueries(query: string): {
     queries.push(`${q} ${knownArtist}`);
   }
 
-  // Only append "<q> songs" for single-word queries (artists/movies) — avoid compilation spam on 2+ word song titles
+  // Only append "<q> songs" when user named a known artist (never hijack exact single-word song titles like "Evergreen" with playlist compilations)
   const wordCount = q.split(/\s+/).filter(Boolean).length;
-  if (
-    wordCount === 1 &&
-    !knownArtist &&
-    !/^(songs?|hits?|music|playlist)$/i.test(q)
-  ) {
+  if (wordCount === 1 && knownArtist) {
     queries.push(`${q} songs`);
   }
 

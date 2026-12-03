@@ -54,7 +54,7 @@ router.get("/", softAuth, async (req: SoftAuthRequest, res: Response): Promise<v
   }
 
   const userId = req.userId;
-  const cacheKey = `search:v11:${q.toLowerCase()}:${lang}:${userId || "guest"}`;
+  const cacheKey = `search:v12:${q.toLowerCase()}:${lang}:${userId || "guest"}`;
   try {
     const hit = await redisGet(cacheKey);
     if (hit) {
@@ -204,6 +204,16 @@ router.get("/", softAuth, async (req: SoftAuthRequest, res: Response): Promise<v
         }
       };
 
+      const upstreamRankMap = new Map<string, number>();
+      if (hybridRes.status === "fulfilled") {
+        hybridRes.value.forEach((s: any, idx: number) => {
+          const sid = String(s?.id || s?.songId || "").trim();
+          if (sid && !upstreamRankMap.has(sid)) {
+            upstreamRankMap.set(sid, idx);
+          }
+        });
+      }
+
       if (pinnedRes.status === "fulfilled") addSongs(pinnedRes.value);
       if (topLangCatalogRes.status === "fulfilled") addSongs(topLangCatalogRes.value);
       if (catalogRes.status === "fulfilled") addSongs(catalogRes.value);
@@ -215,192 +225,7 @@ router.get("/", softAuth, async (req: SoftAuthRequest, res: Response): Promise<v
       }
       if (allRes.status === "fulfilled") addSongs(allRes.value.songs);
 
-      // Merge albums from searchAll + searchAlbums
-      const albumMap = new Map<string, any>();
-      const allResAlbums = allRes.status === "fulfilled" ? allRes.value.albums : [];
-      const directAlbums = directAlbumRes.status === "fulfilled" ? directAlbumRes.value : [];
-
-      for (const alb of [...allResAlbums, ...directAlbums]) {
-        const id = String(alb.id || "");
-        if (id && !albumMap.has(id)) {
-          albumMap.set(id, {
-            ...alb,
-            name: decodeHtmlEntities(alb.name || alb.title || ""),
-            primaryArtists: decodeHtmlEntities(
-              alb.primaryArtists || alb.artist || "Various Artists",
-            ),
-          });
-        }
-      }
-
-      const tempAlbums = Array.from(albumMap.values());
-
-      // Enrich artists from top album & song primary artists (filtering labels/spam)
-      const extractedNames = new Set<string>();
-      for (const alb of tempAlbums.slice(0, 5)) {
-        const names = (alb.primaryArtists || alb.artist || "").split(",");
-        for (const n of names) {
-          const cleanN = n.trim();
-          if (
-            cleanN &&
-            cleanN !== "Various Artists" &&
-            cleanN !== "Unknown Artist" &&
-            !isSpamOrLabelArtist(cleanN)
-          ) {
-            extractedNames.add(cleanN);
-          }
-        }
-      }
-      for (const s of rawSongs.slice(0, 5)) {
-        const names = (s.primaryArtists || s.artist || "").split(",");
-        for (const n of names) {
-          const cleanN = n.trim();
-          if (
-            cleanN &&
-            cleanN !== "Various Artists" &&
-            cleanN !== "Unknown Artist" &&
-            !isSpamOrLabelArtist(cleanN)
-          ) {
-            extractedNames.add(cleanN);
-          }
-        }
-      }
-
-      // Always fetch official artist cards for extracted soundtrack artists first
-      const verifiedSoundtrackArtists: any[] = [];
-      if (extractedNames.size > 0) {
-        try {
-          const extraArtistRes = await Promise.allSettled(
-            Array.from(extractedNames)
-              .slice(0, 4)
-              .map((name) => searchArtists(name, 2)),
-          );
-          for (const r of extraArtistRes) {
-            if (r.status === "fulfilled" && Array.isArray(r.value) && r.value.length > 0) {
-              const first = r.value[0];
-              if (first && first.id && !isSpamOrLabelArtist(first.name || first.title || "")) {
-                verifiedSoundtrackArtists.push(first);
-              }
-            }
-          }
-        } catch {}
-      }
-
-      // Function to extract canonical base name (e.g. "Anirudh Ravichander" from "Anirudh Ravichander Feat. Dhanush")
-      const getCanonicalArtistName = (name: string): string => {
-        if (!name) return "";
-        return decodeHtmlEntities(name)
-          .replace(/\s*feat\..*$/i, "")
-          .replace(/\s*ft\..*$/i, "")
-          .replace(/\s*featuring.*$/i, "")
-          .replace(/\s*&.*$/i, "")
-          .replace(/\s*x\s+.*$/i, "")
-          .replace(/\s*,.*$/i, "")
-          .trim()
-          .toLowerCase();
-      };
-
-      const artistMap = new Map<string, any>();
-      const seenCanonicalArtists = new Set<string>();
-
-      const addArtistIfClean = (a: any, isExtracted = false) => {
-        const id = String(a.id || "");
-        if (!id || artistMap.has(id)) return false;
-
-        const rawName = decodeHtmlEntities(a.name || a.title || "").trim();
-        if (!rawName || isSpamOrLabelArtist(rawName)) return false;
-
-        const canonicalBase = getCanonicalArtistName(rawName);
-        const isFeatVariant = /\b(feat|ft|featuring|&)\b/i.test(rawName);
-
-        // Discard "Feat. X & Y" sub-variant junk cards if the main artist is already present
-        if (isFeatVariant && seenCanonicalArtists.has(canonicalBase)) {
-          return false;
-        }
-
-        // Check query relevance if not explicitly extracted
-        if (!isExtracted) {
-          const qLower = (parsed.normalizedQuery || q).toLowerCase().trim();
-          const aNameLower = rawName.toLowerCase();
-          const isExactOrPrefix =
-            aNameLower === qLower ||
-            aNameLower.startsWith(qLower) ||
-            qLower.startsWith(aNameLower);
-          const isExtractedMatch =
-            extractedNames.has(rawName) || extractedNames.has(canonicalBase);
-
-          if (!isExactOrPrefix && !isExtractedMatch) {
-            return false;
-          }
-        }
-
-        seenCanonicalArtists.add(canonicalBase);
-        artistMap.set(id, { ...a, name: rawName });
-        return true;
-      };
-
-      // Add verified soundtrack primary artists FIRST
-      for (const a of verifiedSoundtrackArtists) {
-        addArtistIfClean(a, true);
-      }
-
-      const allResArtists =
-        allRes.status === "fulfilled" ? allRes.value.artists : [];
-      const directArtists: any[] =
-        artistRes.status === "fulfilled" ? artistRes.value : [];
-
-      for (const a of [...allResArtists, ...directArtists]) {
-        addArtistIfClean(a, false);
-      }
-
-      // Fallback only with non-spam artists if strict filter yields < 2 artists
-      if (artistMap.size < 2) {
-        for (const a of [...allResArtists, ...directArtists]) {
-          const id = String(a.id || "");
-          const rawName = decodeHtmlEntities(a.name || a.title || "").trim();
-          if (id && rawName && !artistMap.has(id) && !isSpamOrLabelArtist(rawName)) {
-            artistMap.set(id, { ...a, name: rawName });
-          }
-        }
-      }
-
-      const rankedArtistsList = rankArtists(
-        parsed.entities.artist || parsed.normalizedQuery || q,
-        Array.from(artistMap.values()),
-      );
-      const artists = rankedArtistsList.slice(0, 8);
-
-      // If top artist exists, fetch top artist's dedicated discography albums and merge them!
-      if (artists.length > 0) {
-        try {
-          const topArtistDetails = await getArtistDetails(String(artists[0].id)).catch(() => null);
-          const artistAlbums = topArtistDetails?.albums || topArtistDetails?.top_albums || [];
-          for (const alb of artistAlbums) {
-            const id = String(alb.id || "");
-            if (id && !albumMap.has(id)) {
-              albumMap.set(id, {
-                id,
-                name: decodeHtmlEntities(alb.name || alb.title || ""),
-                image: Array.isArray(alb.image)
-                  ? alb.image.find((i: any) => i.quality === "500x500")?.url ||
-                    alb.image[alb.image.length - 1]?.url ||
-                    "/placeholder.png"
-                  : typeof alb.image === "string"
-                    ? alb.image
-                    : "/placeholder.png",
-                year: String(alb.year || ""),
-                primaryArtists: decodeHtmlEntities(
-                  alb.artist || alb.primaryArtists || artists[0].name || "Various Artists",
-                ),
-                url: alb.url || "",
-              });
-            }
-          }
-        } catch {}
-      }
-
-      const albums = Array.from(albumMap.values()).slice(0, 50);
-
+      // Rank songs FIRST so downstream artist & discography enrichment uses the true top hits
       let userContext: any = undefined;
       if (userId) {
         try {
@@ -447,20 +272,206 @@ router.get("/", softAuth, async (req: SoftAuthRequest, res: Response): Promise<v
           yearRange: parsed.entities.yearRange,
           relatedMovies: parsed.entities.relatedMovies,
           relatedArtists: parsed.entities.relatedArtists,
+          upstreamRankMap,
+          pinnedIdSet: new Set(pinnedIds),
         },
       ) as Song[];
 
-      // Strictly exclude off-language tracks when user requested a specific language and enough matches exist
       const allowedSet = new Set(allowedLanguages);
       const langFiltered =
         allowedSet.size > 0
           ? ranked.filter((s) => allowedSet.has((s.language || "").toLowerCase()))
           : [];
       const finalRanked = langFiltered.length >= 6 ? langFiltered : ranked;
-
-      // Cache the full ranked pool (up to 100) so any future request can get its own limit
       const allSongs = finalRanked.slice(0, 100);
       const songs = allSongs.slice(0, limit);
+
+      // Merge albums from searchAll + searchAlbums
+      const albumMap = new Map<string, any>();
+      const allResAlbums = allRes.status === "fulfilled" ? allRes.value.albums : [];
+      const directAlbums = directAlbumRes.status === "fulfilled" ? directAlbumRes.value : [];
+
+      for (const alb of [...allResAlbums, ...directAlbums]) {
+        const id = String(alb.id || "");
+        if (id && !albumMap.has(id)) {
+          albumMap.set(id, {
+            ...alb,
+            name: decodeHtmlEntities(alb.name || alb.title || ""),
+            primaryArtists: decodeHtmlEntities(
+              alb.primaryArtists || alb.artist || "Various Artists",
+            ),
+          });
+        }
+      }
+
+      const tempAlbums = Array.from(albumMap.values());
+
+      // Enrich artists from RANKED top songs first (plus albums for non-single-title searches)
+      const extractedNames = new Set<string>();
+      for (const s of allSongs.slice(0, 5)) {
+        const names = (s.primaryArtists || (s as any).artist || "").split(",");
+        for (const n of names) {
+          const cleanN = n.trim();
+          if (
+            cleanN &&
+            cleanN !== "Various Artists" &&
+            cleanN !== "Unknown Artist" &&
+            !isSpamOrLabelArtist(cleanN)
+          ) {
+            extractedNames.add(cleanN);
+          }
+        }
+      }
+      if (parsed.intent !== "specific_song" || extractedNames.size < 3) {
+        for (const alb of tempAlbums.slice(0, 4)) {
+          const names = (alb.primaryArtists || alb.artist || "").split(",");
+          for (const n of names) {
+            const cleanN = n.trim();
+            if (
+              cleanN &&
+              cleanN !== "Various Artists" &&
+              cleanN !== "Unknown Artist" &&
+              !isSpamOrLabelArtist(cleanN)
+            ) {
+              extractedNames.add(cleanN);
+            }
+          }
+        }
+      }
+
+      // Always fetch official artist cards for extracted top song/soundtrack artists first
+      const verifiedSoundtrackArtists: any[] = [];
+      if (extractedNames.size > 0) {
+        try {
+          const extraArtistRes = await Promise.allSettled(
+            Array.from(extractedNames)
+              .slice(0, 4)
+              .map((name) => searchArtists(name, 2)),
+          );
+          for (const r of extraArtistRes) {
+            if (r.status === "fulfilled" && Array.isArray(r.value) && r.value.length > 0) {
+              const first = r.value[0];
+              if (first && first.id && !isSpamOrLabelArtist(first.name || first.title || "")) {
+                verifiedSoundtrackArtists.push(first);
+              }
+            }
+          }
+        } catch {}
+      }
+
+      // Function to extract canonical base name (e.g. "Anirudh Ravichander" from "Anirudh Ravichander Feat. Dhanush")
+      const getCanonicalArtistName = (name: string): string => {
+        if (!name) return "";
+        return decodeHtmlEntities(name)
+          .replace(/\s*feat\..*$/i, "")
+          .replace(/\s*ft\..*$/i, "")
+          .replace(/\s*featuring.*$/i, "")
+          .replace(/\s*&.*$/i, "")
+          .replace(/\s*x\s+.*$/i, "")
+          .replace(/\s*,.*$/i, "")
+          .trim()
+          .toLowerCase();
+      };
+
+      const artistMap = new Map<string, any>();
+      const seenCanonicalArtists = new Set<string>();
+
+      const addArtistIfClean = (a: any, isExtracted = false) => {
+        const id = String(a.id || "");
+        if (!id || artistMap.has(id)) return false;
+
+        const rawName = decodeHtmlEntities(a.name || a.title || "").trim();
+        if (!rawName || isSpamOrLabelArtist(rawName)) return false;
+
+        const canonicalBase = getCanonicalArtistName(rawName);
+        const isFeatVariant = /\b(feat|ft|featuring|&)\b/i.test(rawName);
+
+        if (isFeatVariant && seenCanonicalArtists.has(canonicalBase)) {
+          return false;
+        }
+
+        if (!isExtracted) {
+          const qLower = (parsed.normalizedQuery || q).toLowerCase().trim();
+          const aNameLower = rawName.toLowerCase();
+          const isExactOrPrefix =
+            aNameLower === qLower ||
+            aNameLower.startsWith(qLower) ||
+            qLower.startsWith(aNameLower);
+          const isExtractedMatch =
+            extractedNames.has(rawName) || extractedNames.has(canonicalBase);
+
+          if (!isExactOrPrefix && !isExtractedMatch) {
+            return false;
+          }
+        }
+
+        seenCanonicalArtists.add(canonicalBase);
+        artistMap.set(id, { ...a, name: rawName });
+        return true;
+      };
+
+      for (const a of verifiedSoundtrackArtists) {
+        addArtistIfClean(a, true);
+      }
+
+      const allResArtists =
+        allRes.status === "fulfilled" ? allRes.value.artists : [];
+      const directArtists: any[] =
+        artistRes.status === "fulfilled" ? artistRes.value : [];
+
+      for (const a of [...allResArtists, ...directArtists]) {
+        addArtistIfClean(a, false);
+      }
+
+      if (artistMap.size < 2) {
+        for (const a of [...allResArtists, ...directArtists]) {
+          const id = String(a.id || "");
+          const rawName = decodeHtmlEntities(a.name || a.title || "").trim();
+          if (id && rawName && !artistMap.has(id) && !isSpamOrLabelArtist(rawName)) {
+            artistMap.set(id, { ...a, name: rawName });
+          }
+        }
+      }
+
+      const rankedArtistsList = rankArtists(
+        parsed.entities.artist ||
+          allSongs[0]?.primaryArtists?.split(",")[0]?.trim() ||
+          parsed.normalizedQuery ||
+          q,
+        Array.from(artistMap.values()),
+      );
+      const artists = rankedArtistsList.slice(0, 8);
+
+      // If top artist exists, fetch top artist's dedicated discography albums and merge them!
+      if (artists.length > 0) {
+        try {
+          const topArtistDetails = await getArtistDetails(String(artists[0].id)).catch(() => null);
+          const artistAlbums = topArtistDetails?.albums || topArtistDetails?.top_albums || [];
+          for (const alb of artistAlbums) {
+            const id = String(alb.id || "");
+            if (id && !albumMap.has(id)) {
+              albumMap.set(id, {
+                id,
+                name: decodeHtmlEntities(alb.name || alb.title || ""),
+                image: Array.isArray(alb.image)
+                  ? alb.image.find((i: any) => i.quality === "500x500")?.url ||
+                    alb.image[alb.image.length - 1]?.url ||
+                    "/placeholder.png"
+                  : typeof alb.image === "string"
+                    ? alb.image
+                    : "/placeholder.png",
+                year: String(alb.year || ""),
+                primaryArtists: decodeHtmlEntities(
+                  alb.artist || alb.primaryArtists || artists[0].name || "Various Artists",
+                ),
+                url: alb.url || "",
+              });
+            }
+          }
+        } catch {}
+      }
+
+      const albums = Array.from(albumMap.values()).slice(0, 50);
 
       const relatedSearches = generateRelatedSearches(
         parsed.normalizedQuery || q,
@@ -597,7 +608,7 @@ router.get("/suggestions", async (req: any, res: Response): Promise<void> => {
       return;
     }
 
-    const cacheKey = `suggest:v6:${q.toLowerCase()}`;
+    const cacheKey = `suggest:v7:${q.toLowerCase()}`;
     const payload = await cache.getOrSet(
       cacheKey,
       30,
@@ -675,6 +686,14 @@ router.get("/suggestions", async (req: any, res: Response): Promise<void> => {
         if (songsRes.status === "fulfilled") pushSongs(songsRes.value as any[]);
 
         const normalized = normalizeSongsToCanonical(candidateSongs);
+        const suggestUpstreamMap = new Map<string, number>();
+        if (songsRes.status === "fulfilled" && Array.isArray(songsRes.value)) {
+          (songsRes.value as any[]).forEach((s, idx) => {
+            if (s?.id && !suggestUpstreamMap.has(s.id)) {
+              suggestUpstreamMap.set(s.id, idx);
+            }
+          });
+        }
         const cleanRanked = rankSongs(
           dedupSongs(normalized as RankedSong[], suggestLang),
           primaryTerm,
@@ -687,6 +706,8 @@ router.get("/suggestions", async (req: any, res: Response): Promise<void> => {
             explicitLanguage: suggestLang || null,
             relatedMovies: parsedSuggest.entities.relatedMovies,
             relatedArtists: parsedSuggest.entities.relatedArtists,
+            upstreamRankMap: suggestUpstreamMap,
+            pinnedIdSet: new Set(pinnedIds),
           },
         ) as Song[];
 

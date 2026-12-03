@@ -843,7 +843,12 @@ export function parseQuery(raw: string, preferredLang?: string): ParsedQuery {
         );
       }
       if (!movie && !artist && songName) {
-        expandedQueries.push(`${songName} song`, `${songName} official`);
+        // Avoid generic "<word> song" / "<word> songs" playlist pollution on single-word song titles
+        if (songName.split(/\s+/).length >= 2) {
+          expandedQueries.push(`${songName} official`);
+        } else {
+          expandedQueries.push(`${songName} official audio`);
+        }
       }
       break;
 
