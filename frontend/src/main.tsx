@@ -19,6 +19,15 @@ if (Capacitor.isNativePlatform()) {
   CapacitorUpdater.notifyAppReady().catch((err) => {
     console.error("[OTA] notifyAppReady failed:", err);
   });
+  try {
+    import("./capacitor/pushAnnouncements")
+      .then(({ initPushAnnouncements }) => initPushAnnouncements())
+      .catch((err) => {
+        console.error("[Push] initPushAnnouncements failed:", err);
+      });
+  } catch (err) {
+    console.error("[Push] Failed to schedule push init:", err);
+  }
 }
 
 // @ts-ignore

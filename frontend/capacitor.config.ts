@@ -54,6 +54,7 @@ const config: CapacitorConfig = {
       updateUrl: `${BACKEND_URL}/api/app/update`,
       statsUrl: "",
       appReadyTimeout: 10000,
+      resetWhenUpdate: false,
     },
   },
 };

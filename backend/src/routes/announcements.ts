@@ -4,6 +4,10 @@
 
 import { Router, Request, Response } from "express";
 import { AnnouncementService } from "../services/announcementService.js";
+import {
+  sendAnnouncementTopicPush,
+  validateAnnouncementPushPayload,
+} from "../services/firebaseAdmin.js";
 import { adminAuthMiddleware } from "../middleware/adminAuth.js";
 import { authMiddleware, AuthRequest } from "../middleware/auth.js";
 import { softAuth, SoftAuthRequest } from "../middleware/softAuth.js";
@@ -89,8 +93,8 @@ router.get("/admin", adminAuthMiddleware, async (req: Request, res: Response): P
   }
 });
 
-// POST /api/admin/announcements
-// Create a new announcement
+// POST /api/announcements/admin
+// Create a new announcement (and optionally broadcast Android FCM push)
 router.post("/admin", adminAuthMiddleware, async (req: Request, res: Response): Promise<void> => {
   try {
     const {
@@ -104,6 +108,8 @@ router.post("/admin", adminAuthMiddleware, async (req: Request, res: Response): 
       active,
       priority,
       expiresAt,
+      sendPush,
+      pushRoute,
     } = req.body;
 
     if (!type || !title || !body) {
@@ -114,6 +120,25 @@ router.post("/admin", adminAuthMiddleware, async (req: Request, res: Response): 
     if (type === "whats_new" && !version) {
       res.status(400).json({ error: "version is required for 'whats_new' announcement type." });
       return;
+    }
+
+    let pushValidation: ReturnType<typeof validateAnnouncementPushPayload> | null = null;
+    if (sendPush) {
+      const candidateRoute =
+        typeof pushRoute === "string" && pushRoute.trim()
+          ? pushRoute.trim()
+          : typeof ctaRoute === "string" && ctaRoute.trim().startsWith("/")
+            ? ctaRoute.trim()
+            : undefined;
+      pushValidation = validateAnnouncementPushPayload({
+        title,
+        body,
+        route: candidateRoute,
+      });
+      if (!pushValidation.valid) {
+        res.status(400).json({ error: pushValidation.error });
+        return;
+      }
     }
 
     const created = await AnnouncementService.createAnnouncement({
@@ -129,7 +154,15 @@ router.post("/admin", adminAuthMiddleware, async (req: Request, res: Response): 
       expiresAt: expiresAt ? new Date(expiresAt) : undefined,
     });
 
-    res.status(201).json({ success: true, announcement: created });
+    let pushResult: { sent: boolean; messageId?: string; error?: string } | undefined;
+    if (sendPush && pushValidation?.valid) {
+      const result = await sendAnnouncementTopicPush(pushValidation.payload);
+      pushResult = result.sent
+        ? { sent: true, messageId: result.messageId }
+        : { sent: false, error: result.error };
+    }
+
+    res.status(201).json({ success: true, announcement: created, pushResult });
   } catch (err) {
     console.error("[Announcements Admin] Create error:", err);
     res.status(500).json({ error: "Failed to create announcement" });

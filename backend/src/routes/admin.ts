@@ -4,6 +4,10 @@ import jwt from "jsonwebtoken";
 import { rateLimiter } from "../middleware/rateLimiter.js";
 import { adminAuthMiddleware, AdminAuthRequest } from "../middleware/adminAuth.js";
 import { FeedbackService } from "../services/feedbackService.js";
+import {
+  sendAnnouncementTopicPush,
+  validateAnnouncementPushPayload,
+} from "../services/firebaseAdmin.js";
 
 const router = Router();
 
@@ -189,5 +193,33 @@ router.patch("/feedback/:id/close", adminAuthMiddleware, async (req: AdminAuthRe
     res.status(500).json({ error: "Failed to close feedback." });
   }
 });
+
+// ─────────────────────────────────────────────────────────────────────────────
+// ADMIN PUSH ANNOUNCEMENT BROADCAST (POST /api/admin/announce)
+// ─────────────────────────────────────────────────────────────────────────────
+router.post(
+  "/announce",
+  adminAuthMiddleware,
+  async (req: AdminAuthRequest, res: Response): Promise<void> => {
+    try {
+      const validation = validateAnnouncementPushPayload(req.body);
+      if (!validation.valid) {
+        res.status(400).json({ error: validation.error });
+        return;
+      }
+
+      const result = await sendAnnouncementTopicPush(validation.payload);
+      if (!result.sent) {
+        res.status(result.status).json({ success: false, error: result.error });
+        return;
+      }
+
+      res.json({ success: true, messageId: result.messageId });
+    } catch (err) {
+      console.error("[Admin] POST announce error:", err);
+      res.status(500).json({ error: "Failed to broadcast announcement push." });
+    }
+  },
+);
 
 export default router;

@@ -701,8 +701,25 @@ export async function getAdminAnnouncements(): Promise<{ announcements: any[] }>
   return data;
 }
 
-export async function createAnnouncement(announcementData: any): Promise<{ success: boolean; announcement: any }> {
+export interface PushBroadcastResult {
+  sent: boolean;
+  messageId?: string;
+  error?: string;
+}
+
+export async function createAnnouncement(
+  announcementData: any
+): Promise<{ success: boolean; announcement: any; pushResult?: PushBroadcastResult }> {
   const { data } = await api.post("/api/announcements/admin", announcementData);
+  return data;
+}
+
+export async function sendAdminPushAnnouncement(payload: {
+  title: string;
+  body: string;
+  route?: string;
+}): Promise<{ success: boolean; messageId?: string; error?: string }> {
+  const { data } = await api.post("/api/admin/announce", payload);
   return data;
 }
 

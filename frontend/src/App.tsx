@@ -1,5 +1,6 @@
 import { Suspense, lazy, useEffect } from "react";
-import { Routes, Route, Navigate } from "react-router-dom";
+import { Routes, Route, Navigate, useNavigate } from "react-router-dom";
+import { Capacitor } from "@capacitor/core";
 import { useAuth } from "./auth/AuthContext";
 import { ProtectedRoute, OnboardingGate } from "./auth/ProtectedRoute";
 import { useNetwork } from "./providers/NetworkProvider";
@@ -97,6 +98,33 @@ export default function App() {
 function AppRouter() {
   const { isOnline } = useNetwork();
   const { user } = useAuth();
+  const navigate = useNavigate();
+
+  useEffect(() => {
+    if (!Capacitor.isNativePlatform()) return;
+
+    const handlePushNavigate = (e: Event) => {
+      const route = (e as CustomEvent<{ route?: string }>).detail?.route;
+      if (route && route.startsWith("/")) {
+        navigate(route);
+      }
+    };
+
+    window.addEventListener("soulsync:push_navigate", handlePushNavigate);
+
+    import("./capacitor/pushAnnouncements")
+      .then(({ consumePendingPushRoute }) => {
+        const pending = consumePendingPushRoute();
+        if (pending && pending.startsWith("/")) {
+          navigate(pending);
+        }
+      })
+      .catch(() => {});
+
+    return () => {
+      window.removeEventListener("soulsync:push_navigate", handlePushNavigate);
+    };
+  }, [navigate]);
 
   return (
     <>

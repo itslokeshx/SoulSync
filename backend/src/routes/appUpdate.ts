@@ -11,8 +11,7 @@ const RELEASES_BASE = (
   "https://github.com/itslokeshx/SoulSync/releases/download"
 ).replace(/\/+$/, "");
 
-const VERSION_CACHE_TTL_MS = 30_000;
-let cachedVersion: { value: string; expiresAt: number } | null = null;
+let cachedFileVersion: string | null = null;
 
 function normalizeVersion(value: unknown): string {
   if (typeof value !== "string" && typeof value !== "number") return "";
@@ -35,9 +34,8 @@ function resolveLatestVersion(): string {
   const envVersion = normalizeVersion(process.env.LATEST_WEB_VERSION);
   if (envVersion) return envVersion;
 
-  const now = Date.now();
-  if (cachedVersion && now < cachedVersion.expiresAt) {
-    return cachedVersion.value;
+  if (cachedFileVersion !== null) {
+    return cachedFileVersion;
   }
 
   const candidatePaths = [
@@ -54,7 +52,7 @@ function resolveLatestVersion(): string {
       const parsed = JSON.parse(fs.readFileSync(filePath, "utf-8"));
       const version = normalizeVersion(parsed?.version);
       if (version) {
-        cachedVersion = { value: version, expiresAt: now + VERSION_CACHE_TTL_MS };
+        cachedFileVersion = version;
         return version;
       }
     } catch {
@@ -71,6 +69,7 @@ function resolveLatestVersion(): string {
  * Unauthenticated so native app launches can check for bundle updates before login.
  */
 router.post("/update", (req: Request, res: Response): void => {
+  res.setHeader("Cache-Control", "no-store");
   try {
     const rawVersionName = normalizeVersion(req.body?.version_name);
     const rawVersionBuild = normalizeVersion(req.body?.version_build);

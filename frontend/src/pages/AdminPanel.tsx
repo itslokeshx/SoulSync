@@ -77,8 +77,10 @@ export default function AdminPanel() {
     priority: 0,
     expiresAt: "",
   });
+  const [sendPushOnCreate, setSendPushOnCreate] = useState(false);
   const [editingAnnId, setEditingAnnId] = useState<string | null>(null);
   const [submittingAnn, setSubmittingAnn] = useState(false);
+  const [pushingAnnId, setPushingAnnId] = useState<string | null>(null);
 
   // Initial check on mount
   useEffect(() => {
@@ -293,17 +295,56 @@ export default function AdminPanel() {
   };
 
   // Announcement Handlers
+  const getPushValidationError = (title: string, body: string, route?: string): string | null => {
+    const cleanTitle = title.trim();
+    const cleanBody = body.trim();
+    const cleanRoute = route?.trim();
+    if (!cleanTitle || cleanTitle.length > 100) {
+      return "Push title must be between 1 and 100 characters.";
+    }
+    if (!cleanBody || cleanBody.length > 300) {
+      return "Push body must be between 1 and 300 characters.";
+    }
+    if (cleanRoute && !cleanRoute.startsWith("/")) {
+      return "Push route must start with '/'.";
+    }
+    return null;
+  };
+
   const handleSaveAnnouncement = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!annForm.title.trim() || !annForm.body.trim()) {
       toast.error("Title and body are required.");
       return;
     }
+
+    const willSendPush = !editingAnnId && sendPushOnCreate;
+    if (willSendPush) {
+      const pushErr = getPushValidationError(annForm.title, annForm.body, annForm.ctaRoute);
+      if (pushErr) {
+        toast.error(pushErr);
+        return;
+      }
+      if (
+        !window.confirm(
+          `Publish this announcement and send a native Android push notification to all app users?\n\nTitle: ${annForm.title.trim()}`
+        )
+      ) {
+        return;
+      }
+    }
+
     setSubmittingAnn(true);
     try {
       const payload = {
         ...annForm,
         expiresAt: annForm.expiresAt ? new Date(annForm.expiresAt).toISOString() : undefined,
+        ...(willSendPush
+          ? {
+              sendPush: true,
+              pushRoute: annForm.ctaRoute.trim() || undefined,
+            }
+          : {}),
       };
 
       if (editingAnnId) {
@@ -318,15 +359,58 @@ export default function AdminPanel() {
         const res = await api.createAnnouncement(payload);
         if (res.success) {
           toast.success("Announcement created!");
+          if (willSendPush && res.pushResult) {
+            if (res.pushResult.sent) {
+              toast.success("Native Android push sent to subscribers!");
+            } else {
+              toast.error(
+                res.pushResult.error || "Announcement saved, but push broadcast failed."
+              );
+            }
+          }
           setAnnouncementsList((prev) => [res.announcement, ...prev]);
         }
       }
       resetAnnForm();
-    } catch (err) {
+    } catch (err: any) {
       console.error(err);
-      toast.error("Failed to save announcement.");
+      toast.error(err?.response?.data?.error || "Failed to save announcement.");
     } finally {
       setSubmittingAnn(false);
+    }
+  };
+
+  const handlePushExistingAnnouncement = async (ann: any) => {
+    const pushErr = getPushValidationError(ann.title || "", ann.body || "", ann.ctaRoute);
+    if (pushErr) {
+      toast.error(pushErr);
+      return;
+    }
+    if (
+      !window.confirm(
+        `Send a native Android push notification to all app users?\n\nTitle: ${String(ann.title).trim()}`
+      )
+    ) {
+      return;
+    }
+
+    setPushingAnnId(ann._id);
+    try {
+      const res = await api.sendAdminPushAnnouncement({
+        title: String(ann.title).trim(),
+        body: String(ann.body).trim(),
+        route: typeof ann.ctaRoute === "string" && ann.ctaRoute.trim() ? ann.ctaRoute.trim() : undefined,
+      });
+      if (res.success) {
+        toast.success("Push notification sent to all Android users!");
+      } else {
+        toast.error(res.error || "Failed to send push notification.");
+      }
+    } catch (err: any) {
+      console.error(err);
+      toast.error(err?.response?.data?.error || "Failed to send push notification.");
+    } finally {
+      setPushingAnnId(null);
     }
   };
 
@@ -362,6 +446,7 @@ export default function AdminPanel() {
 
   const resetAnnForm = () => {
     setEditingAnnId(null);
+    setSendPushOnCreate(false);
     setAnnForm({
       type: "whats_new",
       title: "",
@@ -917,6 +1002,32 @@ export default function AdminPanel() {
                 </label>
               </div>
 
+              {!editingAnnId && (
+                <div className="rounded-xl border border-white/10 bg-white/[0.03] p-3 space-y-1.5">
+                  <div className="flex items-center gap-3">
+                    <input
+                      type="checkbox"
+                      id="ann-send-push"
+                      checked={sendPushOnCreate}
+                      onChange={(e) => setSendPushOnCreate(e.target.checked)}
+                      className="rounded accent-sp-green"
+                    />
+                    <label
+                      htmlFor="ann-send-push"
+                      className="text-xs text-white/90 font-semibold cursor-pointer flex items-center gap-1.5"
+                    >
+                      <Send size={13} className="text-sp-green" />
+                      Send native Android push notification on publish
+                    </label>
+                  </div>
+                  <p className="text-[11px] text-white/45 pl-6">
+                    Broadcasts title ({annForm.title.trim().length}/100) &amp; body ({annForm.body.trim().length}/300) via FCM topic{" "}
+                    <code className="text-white/70">announcements</code>
+                    {annForm.ctaRoute.trim() ? ` -> ${annForm.ctaRoute.trim()}` : ""}.
+                  </p>
+                </div>
+              )}
+
               <div className="flex gap-2 pt-3">
                 <button
                   type="submit"
@@ -963,6 +1074,15 @@ export default function AdminPanel() {
                 </div>
 
                 <div className="flex items-center gap-2 shrink-0">
+                  <button
+                    onClick={() => handlePushExistingAnnouncement(ann)}
+                    disabled={pushingAnnId === ann._id}
+                    title="Send native Android push notification"
+                    className="inline-flex items-center gap-1.5 px-2.5 py-2 rounded-xl bg-sp-green/15 hover:bg-sp-green text-sp-green hover:text-black border border-sp-green/30 text-[11px] font-bold transition-colors disabled:opacity-50"
+                  >
+                    <Send size={13} />
+                    <span>{pushingAnnId === ann._id ? "Sending..." : "Push"}</span>
+                  </button>
                   <button
                     onClick={() => handleEditAnnouncement(ann)}
                     className="p-2 rounded-xl bg-white/5 hover:bg-white/10 text-white/70 hover:text-white border border-white/10"
