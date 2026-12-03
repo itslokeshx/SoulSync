@@ -136,6 +136,9 @@ export function clearAllRecentSearches() {
 }
 
 export function useSearch() {
+  const { user } = useAuth();
+  const preferredLang = user?.preferences?.languages?.[0]?.toLowerCase() || "";
+
   const [query, setQuery] = useState("");
   const [debouncedQuery] = useDebounce(query, 280);
   const [debouncedSuggestion] = useDebounce(query, 150);
@@ -179,14 +182,22 @@ export function useSearch() {
         }),
       );
       setSuggestions((prev) => {
-        const artists = prev.filter((s) => s.type === "artist");
+        // Prefer remote verified artists (they include ID + avatar), keep local artist hints only as fallback
+        const remoteArtists = remote.filter((s) => s.type === "artist");
+        const localArtists = prev.filter((s) => s.type === "artist");
+        const artistSeen = new Set<string>();
+        const mergedArtists: Suggestion[] = [];
+        for (const a of [...remoteArtists, ...localArtists]) {
+          const k = a.text.trim().toLowerCase();
+          if (k && !artistSeen.has(k)) {
+            artistSeen.add(k);
+            mergedArtists.push(a);
+          }
+          if (mergedArtists.length >= 2) break;
+        }
+        const remoteSongs = remote.filter((s) => s.type !== "artist").slice(0, 4);
         const queries = prev.filter((s) => s.type === "query");
-        const merged = [
-          ...artists,
-          ...remote.filter((s) => s.type !== "artist").slice(0, 4),
-          ...queries,
-        ].slice(0, 7);
-        return merged;
+        return [...mergedArtists, ...remoteSongs, ...queries].slice(0, 7);
       });
     } catch (err: any) {
       if (err.name === "CanceledError" || err.code === "ERR_CANCELED") return;
@@ -257,9 +268,13 @@ export function useSearch() {
 
     try {
       const { data } = await api.get<SmartSearchResult>("/api/search", {
-        params: { q: term, limit: 50 },
+        params: {
+          q: term,
+          limit: 50,
+          ...(preferredLang ? { lang: preferredLang } : {}),
+        },
         signal: abortRef.current.signal,
-        timeout: 10000,
+        timeout: 12000,
       });
 
       // Ensure arrays are always defined to prevent runtime errors

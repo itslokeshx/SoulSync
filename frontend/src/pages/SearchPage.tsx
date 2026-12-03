@@ -487,6 +487,14 @@ export function SearchPage() {
   const hasArtists = artists.length > 0;
   const hasAnyResults = hasSongs || hasAlbums || hasArtists;
 
+  const handleSongPlay = (song: (typeof songs)[number], position: number) => {
+    const trimmed = query.trim();
+    if (trimmed) {
+      void recordSearchClick(trimmed, song.id, position);
+    }
+    onPlay(song, [song]);
+  };
+
   return (
     <div className="min-h-screen pb-32 pt-2 px-4 md:px-8 max-w-7xl mx-auto space-y-6 animate-fadeIn">
       {/* ── Search Bar & Header ────────────────────────────────────────── */}
@@ -723,7 +731,7 @@ export function SearchPage() {
                         index={i}
                         isCurrent={currentSong?.id === song.id}
                         isPlaying={isPlaying}
-                        onPlay={() => onPlay(song, [song])}
+                        onPlay={() => handleSongPlay(song, i)}
                         liked={!!likedSongs?.[song.id]}
                         onLike={onLike}
                       />
@@ -801,7 +809,7 @@ export function SearchPage() {
                       index={i}
                       isCurrent={currentSong?.id === song.id}
                       isPlaying={isPlaying}
-                      onPlay={() => onPlay(song, [song])}
+                      onPlay={() => handleSongPlay(song, i)}
                       liked={!!likedSongs?.[song.id]}
                       onLike={onLike}
                     />
