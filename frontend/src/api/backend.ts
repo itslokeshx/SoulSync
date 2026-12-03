@@ -485,12 +485,12 @@ export async function getRelatedSongs(
 
 // ── Dashboard ───────────────────────────────────────────────────────────────
 export async function getDashboard(): Promise<any> {
-  const { data } = await api.get("/api/dashboard");
+  const { data } = await api.get("/api/dashboard", { timeout: 15000 });
   return data;
 }
 
 export async function getGuestDashboard(): Promise<any> {
-  const { data } = await api.get("/api/dashboard/guest");
+  const { data } = await api.get("/api/dashboard/guest", { timeout: 15000 });
   return data;
 }
 

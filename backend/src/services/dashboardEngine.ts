@@ -2,7 +2,12 @@ import mongoose from "mongoose";
 import { ListeningHistory } from "../models/ListeningHistory.js";
 import { Playlist } from "../models/Playlist.js";
 import { User } from "../models/User.js";
-import { fetchSongById, hydrateSongsWithCatalog, Song } from "./jiosaavn.js";
+import {
+  fetchSongById,
+  hydrateSongsWithCatalog,
+  getTopCatalogSongsByLanguages,
+  Song,
+} from "./jiosaavn.js";
 import { redisGet, redisSet, redisDel } from "./redis.js";
 import { cache } from "./cache.js";
 import {
@@ -12,6 +17,13 @@ import {
   getLanguageAwareNewReleases,
   getIndustryNewReleases,
 } from "./recommendationEngine.js";
+
+function withTimeout<T>(promise: Promise<T>, ms: number, fallback: T): Promise<T> {
+  return Promise.race([
+    promise,
+    new Promise<T>((resolve) => setTimeout(() => resolve(fallback), ms)),
+  ]);
+}
 
 // ─── TYPES ───────────────────────────────────────────────────────────────────
 export interface DashboardResponse {
@@ -221,14 +233,48 @@ async function computeDashboard(
     langs = userDoc.preferences.languages;
   }
 
+  let usedFallback = false;
+
   try {
     if (isGuest) {
-      const [rawGlobal, english, tamil, hindi] = await Promise.all([
-        getIndustryNewReleases(["english", "pop", "french", "spanish", "latin"], 35),
-        getIndustryNewReleases(["english"], 20),
-        getIndustryNewReleases(["tamil"], 20),
-        getIndustryNewReleases(["hindi"], 20),
-      ]);
+      const timedOutSentinel = Symbol("timeout");
+      const guestResult = await withTimeout<
+        [Song[], Song[], Song[], Song[]] | typeof timedOutSentinel
+      >(
+        Promise.all([
+          getIndustryNewReleases(["english", "pop"], 35),
+          getIndustryNewReleases(["english"], 20),
+          getIndustryNewReleases(["tamil"], 20),
+          getIndustryNewReleases(["hindi"], 20),
+        ]),
+        8000,
+        timedOutSentinel,
+      );
+
+      let rawGlobal: Song[] = [];
+      let english: Song[] = [];
+      let tamil: Song[] = [];
+      let hindi: Song[] = [];
+
+      if (guestResult === timedOutSentinel) {
+        usedFallback = true;
+      } else {
+        [rawGlobal, english, tamil, hindi] = guestResult;
+      }
+
+      // MongoDB SongCatalog fallback if upstream timed out or returned empty
+      if (english.length === 0 || tamil.length === 0 || hindi.length === 0) {
+        usedFallback = true;
+        const [catEn, catTa, catHi] = await Promise.all([
+          english.length > 0 ? Promise.resolve(english) : getTopCatalogSongsByLanguages(["english"], 20),
+          tamil.length > 0 ? Promise.resolve(tamil) : getTopCatalogSongsByLanguages(["tamil"], 20),
+          hindi.length > 0 ? Promise.resolve(hindi) : getTopCatalogSongsByLanguages(["hindi"], 20),
+        ]);
+        english = catEn;
+        tamil = catTa;
+        hindi = catHi;
+        if (rawGlobal.length === 0) rawGlobal = english;
+      }
 
       const pureGlobal = rawGlobal.filter((s) => !isIndianSong(s));
 
@@ -248,67 +294,78 @@ async function computeDashboard(
     console.error("[Dashboard] New Releases setup error:", err);
   }
 
-  // C. Made For You & B. New Releases (if not guest) in parallel
+  // C. Made For You & B. New Releases (if not guest) in parallel with strict 8s deadline
   let madeForYouSongs: Song[] = [];
-  try {
-    if (isGuest) {
-      const rawMadeForYou = await getTasteProfileBatch(
-        null,
-        Array.from(globalExcludeIds),
-        45,
-        null,
-        "guest"
+  if (!isGuest) {
+    try {
+      const [rawNewReleases, rawMadeForYou] = await withTimeout<[Song[], Song[]]>(
+        Promise.all([
+          getIndustryNewReleases(langs, 25).catch(() => [] as Song[]),
+          getTasteProfileBatch(
+            tasteProfile,
+            Array.from(globalExcludeIds),
+            45,
+            userDoc?.preferences,
+            userId,
+            { likedSongs: userDoc?.likedSongs, playlists },
+          ).catch(() => [] as Song[]),
+        ]),
+        8000,
+        [[], []],
       );
-      madeForYouSongs = rawMadeForYou
-        .filter((s) => !globalExcludeIds.has(s.id))
-        .slice(0, 36);
-    } else {
-      const [rawNewReleases, rawMadeForYou] = await Promise.all([
-        getIndustryNewReleases(langs, 25),
-        getTasteProfileBatch(
-          tasteProfile,
-          Array.from(globalExcludeIds),
-          45,
-          userDoc?.preferences,
-          userId,
-          { likedSongs: userDoc?.likedSongs, playlists },
-        ),
-      ]);
 
-      newReleasesSongs = rawNewReleases
-        .filter((s) => !globalExcludeIds.has(s.id))
-        .slice(0, 20);
+      if (rawNewReleases.length === 0 || rawMadeForYou.length === 0) {
+        usedFallback = true;
+        const catalogBackup = await getTopCatalogSongsByLanguages(langs, 36);
+        const nrSource = rawNewReleases.length > 0 ? rawNewReleases : catalogBackup;
+        const mfySource = rawMadeForYou.length > 0 ? rawMadeForYou : catalogBackup;
 
-      for (const s of newReleasesSongs) {
-        globalExcludeIds.add(s.id);
+        newReleasesSongs = nrSource
+          .filter((s) => !globalExcludeIds.has(s.id))
+          .slice(0, 20);
+        for (const s of newReleasesSongs) {
+          globalExcludeIds.add(s.id);
+        }
+        madeForYouSongs = mfySource
+          .filter((s) => !globalExcludeIds.has(s.id))
+          .slice(0, 36);
+      } else {
+        newReleasesSongs = rawNewReleases
+          .filter((s) => !globalExcludeIds.has(s.id))
+          .slice(0, 20);
+
+        for (const s of newReleasesSongs) {
+          globalExcludeIds.add(s.id);
+        }
+
+        madeForYouSongs = rawMadeForYou
+          .filter((s) => !globalExcludeIds.has(s.id))
+          .slice(0, 36);
       }
 
-      madeForYouSongs = rawMadeForYou
-        .filter((s) => !globalExcludeIds.has(s.id))
-        .slice(0, 36);
-
       if (madeForYouSongs.length < 24) {
-        for (const s of rawMadeForYou) {
+        const pool = rawMadeForYou.length > 0 ? rawMadeForYou : newReleasesSongs;
+        for (const s of pool) {
           if (!madeForYouSongs.some((m) => m.id === s.id)) {
             madeForYouSongs.push(s);
             if (madeForYouSongs.length >= 36) break;
           }
         }
       }
-    }
 
-    for (const s of madeForYouSongs) {
-      globalExcludeIds.add(s.id);
-    }
+      for (const s of madeForYouSongs) {
+        globalExcludeIds.add(s.id);
+      }
 
-    // Record surfaced Made For You songs in RecentlyRecommended collection
-    if (!isGuest && userId && madeForYouSongs.length > 0) {
-      const surfacedIds = madeForYouSongs.map((s) => s.id);
-      const { recordRecentlyRecommended } = await import("./scoringUtils.js");
-      recordRecentlyRecommended(userId, surfacedIds, "made_for_you").catch(() => {});
+      // Record surfaced Made For You songs in RecentlyRecommended collection
+      if (userId && madeForYouSongs.length > 0) {
+        const surfacedIds = madeForYouSongs.map((s) => s.id);
+        const { recordRecentlyRecommended } = await import("./scoringUtils.js");
+        recordRecentlyRecommended(userId, surfacedIds, "made_for_you").catch(() => {});
+      }
+    } catch (err) {
+      console.error("[Dashboard] Recommendations fetches error:", err);
     }
-  } catch (err) {
-    console.error("[Dashboard] Recommendations fetches error:", err);
   }
 
   // Liked Songs mapping (from pre-loaded userDoc)
@@ -356,8 +413,9 @@ async function computeDashboard(
     generatedAt: Date.now(),
   };
 
-  // Cache dashboard payload for SWR across both dev & prod (invalidated on play/like/playlist mutations)
-  await redisSet(cacheKey, JSON.stringify(response), DASHBOARD_STALE_TTL_SEC).catch(() => {});
+  // Cache full builds for 1h SWR; cache degraded catalog fallbacks briefly (45s) so fresh recs recover automatically
+  const cacheTtlSec = usedFallback ? 45 : DASHBOARD_STALE_TTL_SEC;
+  await redisSet(cacheKey, JSON.stringify(response), cacheTtlSec).catch(() => {});
 
   return response;
 }

@@ -12,6 +12,7 @@ import forge from "node-forge";
 import { redisGet, redisSet } from "./redis.js";
 import { cache } from "./cache.js";
 import {
+  SongCatalog,
   upsertCatalogSongs,
   findCatalogSongById,
   findCatalogSongsByIds,
@@ -22,8 +23,8 @@ const JIOSAAVN_DIRECT = (
   process.env.JIOSAAVN_DIRECT_URL || "https://www.jiosaavn.com/api.php"
 ).replace(/\/$/, "");
 
-const REQUEST_TIMEOUT = 5000; // 5 seconds
-const DIRECT_TIMEOUT = 4000;
+const REQUEST_TIMEOUT = 3000; // 3 seconds
+const DIRECT_TIMEOUT = 3200;
 const SONG_CACHE_TTL_SEC = 3600; // 1 hour
 
 // ── DES-ECB Decryption for JioSaavn encrypted_media_url ────────
@@ -94,9 +95,9 @@ function recordSuccess(key: string): void {
   breakers.delete(key);
 }
 
-function recordFailure(key: string, reason: string): void {
+function recordFailure(key: string, reason: string, fastTrip = false): void {
   const st = breakers.get(key) || { failures: 0, openUntil: 0 };
-  st.failures += 1;
+  st.failures = fastTrip ? BREAKER_THRESHOLD : st.failures + 1;
   st.lastError = reason;
   if (st.failures >= BREAKER_THRESHOLD) {
     st.openUntil = Date.now() + BREAKER_COOLDOWN_MS;
@@ -300,13 +301,14 @@ async function fetchWithRetry(
   timeout = REQUEST_TIMEOUT,
 ): Promise<any> {
   const isUserQuery = hasActiveUserQueries();
+  const effectiveAttempts = isUserQuery ? attempts : 1;
   const delay = (ms: number) => new Promise((res) => setTimeout(res, ms));
 
-  for (let i = 0; i < attempts; i++) {
+  for (let i = 0; i < effectiveAttempts; i++) {
     const controller = new AbortController();
     const timer = setTimeout(
       () => controller.abort(),
-      i === 0 ? timeout : timeout + 1000,
+      i === 0 ? timeout : timeout + 500,
     );
 
     try {
@@ -319,14 +321,16 @@ async function fetchWithRetry(
       });
 
       if (res.status === 429) {
-        const wait = isUserQuery ? 600 : 1200 * (i + 1);
-        await delay(wait);
-        continue;
+        if (isUserQuery && i < effectiveAttempts - 1) {
+          await delay(400);
+          continue;
+        }
+        throw new Error("HTTP 429");
       }
 
       if (!res.ok) {
-        if (res.status >= 500 && i < attempts - 1) {
-          await delay(400 * (i + 1));
+        if (res.status >= 500 && i < effectiveAttempts - 1) {
+          await delay(300 * (i + 1));
           continue;
         }
         throw new Error(`HTTP ${res.status}`);
@@ -334,8 +338,8 @@ async function fetchWithRetry(
 
       return await res.json();
     } catch (err: any) {
-      if (err?.name === "AbortError" && i < attempts - 1) continue;
-      if (i === attempts - 1) throw err;
+      if (err?.name === "AbortError" && i < effectiveAttempts - 1) continue;
+      throw err;
     } finally {
       clearTimeout(timer);
     }
@@ -372,7 +376,9 @@ const fetchSafe = async (urlOrPath: string, attempts = 2): Promise<any> => {
       }
       recordFailure(wrapperBase, res?.message || "unsuccessful payload");
     } catch (err: any) {
-      recordFailure(wrapperBase, err?.message || "network error");
+      const msg = err?.message || "network error";
+      const isHardLimit = msg.includes("402") || msg.includes("429") || msg.includes("403");
+      recordFailure(wrapperBase, msg, isHardLimit);
     }
   }
 
@@ -513,6 +519,35 @@ export function normalizeSongToCanonical(raw: any): Song | null {
   };
 }
 
+const pendingCatalogUpserts = new Map<string, CatalogUpsertItem>();
+let catalogFlushTimer: ReturnType<typeof setTimeout> | null = null;
+
+function flushCatalogUpserts(): void {
+  catalogFlushTimer = null;
+  if (pendingCatalogUpserts.size === 0) return;
+  const batch = Array.from(pendingCatalogUpserts.values()).slice(0, 200);
+  for (const it of batch) {
+    if (it.song?.id) pendingCatalogUpserts.delete(it.song.id);
+  }
+  upsertCatalogSongs(batch).catch(() => {});
+  if (pendingCatalogUpserts.size > 0) {
+    catalogFlushTimer = setTimeout(flushCatalogUpserts, 500);
+    catalogFlushTimer.unref?.();
+  }
+}
+
+function queueCatalogUpserts(items: CatalogUpsertItem[]): void {
+  for (const it of items) {
+    if (it.song?.id && pendingCatalogUpserts.size < 500) {
+      pendingCatalogUpserts.set(it.song.id, it);
+    }
+  }
+  if (!catalogFlushTimer && pendingCatalogUpserts.size > 0) {
+    catalogFlushTimer = setTimeout(flushCatalogUpserts, 1200);
+    catalogFlushTimer.unref?.();
+  }
+}
+
 function normalizeAndPersistCatalog(raws: any[]): Song[] {
   const songs: Song[] = [];
   const catalogItems: CatalogUpsertItem[] = [];
@@ -535,7 +570,7 @@ function normalizeAndPersistCatalog(raws: any[]): Song[] {
   }
 
   if (catalogItems.length > 0) {
-    upsertCatalogSongs(catalogItems).catch(() => {});
+    queueCatalogUpserts(catalogItems);
   }
 
   return songs;
@@ -543,6 +578,33 @@ function normalizeAndPersistCatalog(raws: any[]): Song[] {
 
 export function normalizeSongsToCanonical(raws: any[]): Song[] {
   return normalizeAndPersistCatalog(raws);
+}
+
+export async function getTopCatalogSongsByLanguages(
+  langs: string[] = [],
+  limit = 25,
+): Promise<Song[]> {
+  if (SongCatalog.db?.readyState !== 1) return [];
+  try {
+    const cleanLangs = langs.map((l) => l.toLowerCase().trim()).filter(Boolean);
+    const filter = cleanLangs.length > 0 ? { language: { $in: cleanLangs } } : {};
+    const docs = await SongCatalog.find(filter)
+      .sort({ playCount: -1, lastResolvedAt: -1 })
+      .limit(limit)
+      .lean();
+
+    const mapped = docs.map((d) => catalogDocToSong(d)).filter((s): s is Song => Boolean(s));
+    if (mapped.length > 0 || cleanLangs.length === 0) return mapped;
+
+    // Fallback across all languages if language filter has no catalog entries yet
+    const anyDocs = await SongCatalog.find({})
+      .sort({ playCount: -1, lastResolvedAt: -1 })
+      .limit(limit)
+      .lean();
+    return anyDocs.map((d) => catalogDocToSong(d)).filter((s): s is Song => Boolean(s));
+  } catch {
+    return [];
+  }
 }
 
 function catalogDocToSong(doc: any): Song | null {

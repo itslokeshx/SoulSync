@@ -1,8 +1,8 @@
 {
-  "version": "5.1.2",
-  "apk_url": "https://sourceforge.net/projects/soulsync/files/v5.1.2/SoulSync_5.1.2.apk/download",
-  "exe_url": "https://sourceforge.net/projects/soulsync/files/v5.1.2/SoulSync_5.1.2.exe/download",
-  "deb_url": "https://sourceforge.net/projects/soulsync/files/v5.1.2/SoulSync_5.1.2.deb/download",
+  "version": "5.2.0",
+  "apk_url": "https://sourceforge.net/projects/soulsync/files/v5.2.0/SoulSync_5.2.0.apk/download",
+  "exe_url": "https://sourceforge.net/projects/soulsync/files/v5.2.0/SoulSync_5.2.0.exe/download",
+  "deb_url": "https://sourceforge.net/projects/soulsync/files/v5.2.0/SoulSync_5.2.0.deb/download",
   "mandatory": false,
-  "changelog": "• 100% Cloud-Driven Dashboard: History & Continue Listening now sync seamlessly across all devices.\n• Recommendation Engine: Made For You and Daily Mix yield rich 24+ song personalized feeds.\n• Redesigned About Page: Topic-wise layout, FAQ accordions, and developer social links.\n• Admin Panel: Feature Spotlight announcement support & stability fixes."
+  "changelog": "• SoulSync 2026 Wrapped: Full-screen interactive Profile experience with 3D Sonic Orb, stats insights, and shareable receipt.\n• Silent OTA Live Updates & Native Android Push: Faster app updates and real-time announcement notifications.\n• Instant Dashboard & Performance Pass: Persisted SWR caching, sub-second feed loading, and optimized playback stability."
 }

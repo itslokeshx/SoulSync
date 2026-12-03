@@ -1033,16 +1033,13 @@ export async function getTasteProfileBatch(
 
   const allBucketIds = Array.from(new Set([...forgottenCandidateIds, ...playlistCandidateIds]));
 
-  const [{ candidates, candidateSourcesMap }, fetchedBucketSongs] = await Promise.all([
-    generateCandidatePool(
-      tasteProfile,
-      sessionState,
-      allowedLangs,
-      excludeSetForDiscovery,
-      userId,
-      200,
-      likedSongs,
-    ),
+  const withCap = <T>(p: Promise<T>, ms: number, fallback: T): Promise<T> =>
+    Promise.race([
+      p,
+      new Promise<T>((resolve) => setTimeout(() => resolve(fallback), ms)),
+    ]);
+
+  const bucketFetchPromise: Promise<Song[]> =
     allBucketIds.length > 0
       ? cache.getOrSet<Song[]>(
           `rec:user_cuts:${userId || "guest"}:${allBucketIds.length}:${allBucketIds[0] || ""}:${allBucketIds[allBucketIds.length - 1] || ""}`,
@@ -1050,7 +1047,24 @@ export async function getTasteProfileBatch(
           () => fetchSongsByIds(allBucketIds),
           (songs) => Array.isArray(songs) && songs.length > 0,
         )
-      : Promise.resolve([] as Song[]),
+      : Promise.resolve([] as Song[]);
+
+  const emptyPool = { candidates: [] as Song[], candidateSourcesMap: new Map<string, string[]>() };
+  const [{ candidates, candidateSourcesMap }, fetchedBucketSongs] = await Promise.all([
+    withCap(
+      generateCandidatePool(
+        tasteProfile,
+        sessionState,
+        allowedLangs,
+        excludeSetForDiscovery,
+        userId,
+        200,
+        likedSongs,
+      ),
+      7500,
+      emptyPool,
+    ),
+    withCap(bucketFetchPromise, 4000, [] as Song[]),
   ]);
 
   const bucketSongMap = new Map<string, Song>();
@@ -1215,13 +1229,11 @@ async function fetchCuratedNewReleases(lang: string): Promise<Song[]> {
       const searchTerms = (LANGUAGE_PLAYLIST_MAP[normalizedLang] || [
         `latest ${lang}`,
         `new releases ${lang}`,
-        `trending ${lang} hits`,
-      ]).slice(0, 3);
+      ]).slice(0, 2);
 
       const searchQueries = [
         `new ${lang} songs ${currentYear}`,
         `latest ${lang} hits ${currentYear}`,
-        `trending ${lang} releases ${currentYear}`,
       ];
 
       const candidates: Song[] = [];
@@ -1247,10 +1259,10 @@ async function fetchCuratedNewReleases(lang: string): Promise<Song[]> {
         if (res.status === "fulfilled" && Array.isArray(res.value)) {
           for (const playlist of res.value) {
             if (playlist?.id) playlistIdSet.add(playlist.id);
-            if (playlistIdSet.size >= 4) break;
+            if (playlistIdSet.size >= 2) break;
           }
         }
-        if (playlistIdSet.size >= 4) break;
+        if (playlistIdSet.size >= 2) break;
       }
 
       for (const res of searchResults) {
@@ -1346,8 +1358,14 @@ export async function getIndustryNewReleases(
     `rec:industry_new:${langKey}:${limit}`,
     1800,
     async () => {
+      const withCap = <T>(p: Promise<T>, ms: number, fallback: T): Promise<T> =>
+        Promise.race([
+          p,
+          new Promise<T>((resolve) => setTimeout(() => resolve(fallback), ms)),
+        ]);
+
       const fetchResults = await Promise.allSettled(
-        targetLangs.map((l) => fetchCuratedNewReleases(l)),
+        targetLangs.map((l) => withCap(fetchCuratedNewReleases(l), 6000, [] as Song[])),
       );
 
       const songLists: Song[][] = fetchResults
@@ -1372,20 +1390,28 @@ export async function getIndustryNewReleases(
 
       let enrichedSongs: Song[] = [];
       try {
-        const enrichCap = Math.max(limit * 2, 60);
+        const enrichCap = Math.min(limit, 30);
         const idsToEnrich = candidates
           .filter((c) => !c.releaseDate || !c.playCount)
           .slice(0, enrichCap)
           .map((s) => s.id);
 
         if (idsToEnrich.length > 0) {
-          const rawEnriched = await getSongsDetailsBatch(idsToEnrich);
-          const normalizedEnriched = normalizeSongsToCanonical(rawEnriched);
-          const enrichedMap = new Map<string, Song>();
-          for (const s of normalizedEnriched) {
-            if (s?.id) enrichedMap.set(s.id, s);
+          const rawEnriched = await withCap(
+            getSongsDetailsBatch(idsToEnrich),
+            2500,
+            [] as Song[],
+          );
+          if (rawEnriched.length > 0) {
+            const normalizedEnriched = normalizeSongsToCanonical(rawEnriched);
+            const enrichedMap = new Map<string, Song>();
+            for (const s of normalizedEnriched) {
+              if (s?.id) enrichedMap.set(s.id, s);
+            }
+            enrichedSongs = candidates.map((c) => enrichedMap.get(c.id) || c);
+          } else {
+            enrichedSongs = candidates;
           }
-          enrichedSongs = candidates.map((c) => enrichedMap.get(c.id) || c);
         } else {
           enrichedSongs = candidates;
         }

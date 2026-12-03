@@ -1,6 +1,7 @@
 import { redisGet, redisSet, redisDel } from "./redis.js";
 
-const inFlightRequests = new Map<string, Promise<unknown>>();
+const SINGLE_FLIGHT_MAX_AGE_MS = 18_000;
+const inFlightRequests = new Map<string, { promise: Promise<unknown>; startedAt: number }>();
 
 export const cache = {
   get: async <T>(key: string): Promise<T | null> => {
@@ -38,15 +39,25 @@ export const cache = {
   /**
    * Deduplicates concurrent identical async operations in-flight.
    * Multiple simultaneous callers share the same promise so only one upstream/DB call executes.
+   * Evicts stale entries older than SINGLE_FLIGHT_MAX_AGE_MS so a stalled upstream call never wedges callers permanently.
    */
   singleFlight: async <T>(key: string, loader: () => Promise<T>): Promise<T> => {
-    const existing = inFlightRequests.get(key) as Promise<T> | undefined;
-    if (existing) return existing;
+    const existing = inFlightRequests.get(key);
+    if (existing && Date.now() - existing.startedAt < SINGLE_FLIGHT_MAX_AGE_MS) {
+      return existing.promise as Promise<T>;
+    }
 
+    const entry: { promise: Promise<unknown>; startedAt: number } = {
+      promise: Promise.resolve(),
+      startedAt: Date.now(),
+    };
     const promise = loader().finally(() => {
-      inFlightRequests.delete(key);
+      if (inFlightRequests.get(key) === entry) {
+        inFlightRequests.delete(key);
+      }
     });
-    inFlightRequests.set(key, promise);
+    entry.promise = promise;
+    inFlightRequests.set(key, entry);
     return promise;
   },
 
