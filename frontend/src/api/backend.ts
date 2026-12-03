@@ -1,6 +1,6 @@
 import axios from "axios";
 import { Playlist, AIPlaylistResult } from "../types/playlist";
-import { User, UserStats } from "../types/user";
+import { User, UserStats, Wrapped2026Data } from "../types/user";
 import { isNative } from "../utils/platform";
 import { bestImg, getArtists } from "../lib/helpers";
 
@@ -348,6 +348,17 @@ export async function unfollowArtist(artistId: string): Promise<void> {
 
 export async function getUserStats(): Promise<UserStats> {
   const { data } = await api.get("/api/user/stats");
+  return data;
+}
+
+export async function getWrapped2026(): Promise<Wrapped2026Data> {
+  const tz =
+    typeof Intl !== "undefined"
+      ? Intl.DateTimeFormat().resolvedOptions().timeZone
+      : undefined;
+  const { data } = await api.get("/api/user/wrapped/2026", {
+    params: tz ? { tz } : undefined,
+  });
   return data;
 }
 

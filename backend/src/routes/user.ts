@@ -7,6 +7,7 @@ import { softAuth, SoftAuthRequest } from "../middleware/softAuth.js";
 import { redisDel } from "../services/redis.js";
 import { maybeRecomputeTaste, recordCooccurrence } from "../services/recommendationEngine.js";
 import { recordRecommendationEvent } from "../services/eventPipeline.js";
+import { getWrapped2026, WRAPPED_2026_CACHE_PREFIX } from "../services/wrappedService.js";
 
 const router = Router();
 
@@ -144,8 +145,11 @@ router.post(
         });
       }
 
-      // Invalidate the dashboard cache so "Continue Listening" stays fresh
-      await redisDel(`dashboard:${req.userId}`).catch(() => {});
+      // Invalidate dashboard & wrapped caches so stats stay fresh
+      await Promise.allSettled([
+        redisDel(`dashboard:${req.userId}`),
+        redisDel(`${WRAPPED_2026_CACHE_PREFIX}${req.userId}`),
+      ]);
 
       // Fire-and-forget: update recommendation signals
       // These run async — don't block the response
@@ -509,6 +513,26 @@ router.get(
     } catch (err) {
       console.error("[User] Stats error:", err);
       res.status(500).json({ error: "Failed to fetch stats" });
+    }
+  },
+);
+
+// GET /api/user/wrapped/2026 — 2026 Wrapped listening summary
+router.get(
+  "/wrapped/2026",
+  authMiddleware,
+  async (req: AuthRequest, res: Response): Promise<void> => {
+    try {
+      if (!req.userId) {
+        res.status(401).json({ error: "Authentication required" });
+        return;
+      }
+      const tz = typeof req.query.tz === "string" ? req.query.tz : undefined;
+      const wrapped = await getWrapped2026(req.userId, tz);
+      res.json(wrapped);
+    } catch (err) {
+      console.error("[User] Wrapped 2026 error:", err);
+      res.status(500).json({ error: "Failed to fetch 2026 Wrapped" });
     }
   },
 );

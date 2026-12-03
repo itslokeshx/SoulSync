@@ -13,6 +13,8 @@ import { useUIStore } from "../../store/uiStore";
 import { useDownloadStore } from "../../store/downloadStore";
 import { useAnnouncements } from "../../hooks/useAnnouncements";
 import { useDuoStore } from "../../duo/duoStore";
+import { useAuth } from "../../auth/AuthContext";
+import { useWrappedUnseen } from "../../utils/wrappedNotice";
 
 export const Sidebar = () => {
   const location = useLocation();
@@ -20,6 +22,8 @@ export const Sidebar = () => {
   const collapsed = useUIStore((s) => s.sidebarCollapsed);
   const toggleSidebar = useUIStore((s) => s.toggleSidebar);
   const { unreadCount } = useAnnouncements();
+  const { user } = useAuth();
+  const wrappedUnseen = useWrappedUnseen(user?._id);
   const { active: duoActive, partnerConnected } = useDuoStore();
 
   const view =
@@ -78,7 +82,12 @@ export const Sidebar = () => {
             <span className="relative inline-flex rounded-full h-2 w-2 bg-sp-green" />
           </span>
         )}
-        {id === "profile" && unreadCount > 0 && (
+        {id === "profile" && wrappedUnseen && !collapsed && (
+          <span className="relative z-10 px-1.5 py-0.5 rounded-full bg-sp-green/15 border border-sp-green/35 font-mono text-[9px] font-bold text-sp-green tracking-wider">
+            2026
+          </span>
+        )}
+        {id === "profile" && (unreadCount > 0 || wrappedUnseen) && (
           <span className="absolute top-1 right-1 z-20 flex h-2 w-2">
             <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-sp-green opacity-75" />
             <span className="relative inline-flex rounded-full h-2 w-2 bg-sp-green shadow-[0_0_8px_#1db954]" />

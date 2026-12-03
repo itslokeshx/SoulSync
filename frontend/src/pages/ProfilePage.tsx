@@ -1,4 +1,5 @@
-import { useState, useEffect } from "react";
+import { Suspense, lazy, useState, useEffect, useCallback } from "react";
+import { createPortal } from "react-dom";
 import { useNavigate } from "react-router-dom";
 import { motion } from "framer-motion";
 import {
@@ -13,17 +14,15 @@ import {
   Check,
   X,
   MessageSquare,
-  Sparkles,
-  ShieldAlert,
-  Megaphone,
   Bell,
   Smartphone,
   Info,
+  ArrowUpRight,
 } from "lucide-react";
 import { useAuth } from "../auth/AuthContext";
 import { useApp } from "../context/AppContext";
 import * as api from "../api/backend";
-import { UserStats } from "../types/user";
+import { UserStats, Wrapped2026Data } from "../types/user";
 import { onImgErr } from "../lib/helpers";
 import { isNative } from "../utils/platform";
 import { useApkDownloadUrl } from "../hooks/useApkDownloadUrl";
@@ -31,8 +30,9 @@ import toast from "react-hot-toast";
 import { FeedbackModal } from "../components/ui/FeedbackModal";
 import { FeedbackHistoryModal } from "../components/ui/FeedbackHistoryModal";
 import { useAnnouncements } from "../hooks/useAnnouncements";
-import { useAnnouncementStore } from "../store/announcementStore";
 import { analytics } from "../services/analytics";
+
+const WrappedModal = lazy(() => import("../components/wrapped/WrappedModal"));
 
 const ALL_LANGUAGES = [
   "english",
@@ -90,18 +90,26 @@ export default function ProfilePage() {
   const [isHistoryOpen, setIsHistoryOpen] = useState(false);
   const [hasUnreadReply, setHasUnreadReply] = useState(false);
 
+  // 2026 Wrapped state
+  const [wrappedOpen, setWrappedOpen] = useState(false);
+  const [wrappedData, setWrappedData] = useState<Wrapped2026Data | null>(null);
+  const [wrappedLoading, setWrappedLoading] = useState(false);
+  const [wrappedError, setWrappedError] = useState<string | null>(null);
 
-  const checkUnreadReplies = () => {
+  const checkUnreadReplies = useCallback(() => {
     if (!user) return;
-    api.getUserFeedbackHistory()
+    api
+      .getUserFeedbackHistory()
       .then((res) => {
         if (res.history) {
-          const unread = res.history.some((item: any) => item.reply && item.replySeen === false);
+          const unread = res.history.some(
+            (item: any) => item.reply && item.replySeen === false,
+          );
           setHasUnreadReply(unread);
         }
       })
       .catch(() => {});
-  };
+  }, [user]);
 
   const handleOpenChat = () => {
     setHasUnreadReply(false);
@@ -118,7 +126,8 @@ export default function ProfilePage() {
   );
   // Announcements state
   const { unreadCount, togglePanel } = useAnnouncements();
-  const fetchStats = (showLoading = true) => {
+
+  const fetchStats = useCallback((showLoading = true) => {
     if (showLoading) setLoading(true);
     api
       .getUserStats()
@@ -128,22 +137,47 @@ export default function ProfilePage() {
       })
       .catch(() => setStatsError(true))
       .finally(() => setLoading(false));
-  };
+  }, []);
+
+  const fetchWrapped = useCallback(
+    (showSpinner = true) => {
+      if (!isAuthenticated) return;
+      if (showSpinner) setWrappedLoading(true);
+      setWrappedError(null);
+      api
+        .getWrapped2026()
+        .then((data) => {
+          setWrappedData(data);
+          setWrappedError(null);
+        })
+        .catch((err: any) => {
+          setWrappedError(
+            err?.response?.data?.error ||
+              "Could not reach SoulSync servers. Please try again.",
+          );
+        })
+        .finally(() => setWrappedLoading(false));
+    },
+    [isAuthenticated],
+  );
 
   useEffect(() => {
+    if (!isAuthenticated) return;
     // Fetch on mount
     fetchStats();
+    fetchWrapped(false);
     checkUnreadReplies();
     // Re-fetch whenever the tab/app comes back into focus — silently, no skeleton
     const onVisible = () => {
       if (document.visibilityState === "visible") {
         fetchStats(false);
+        fetchWrapped(false);
         checkUnreadReplies();
       }
     };
     document.addEventListener("visibilitychange", onVisible);
     return () => document.removeEventListener("visibilitychange", onVisible);
-  }, []);
+  }, [isAuthenticated, fetchStats, fetchWrapped, checkUnreadReplies]);
 
   // Reset edit fields when user changes
   useEffect(() => {
@@ -153,6 +187,19 @@ export default function ProfilePage() {
       setEditMoods(user.preferences?.moods || []);
     }
   }, [user]);
+
+  const handleOpenWrapped = () => {
+    setWrappedOpen(true);
+    if (!wrappedData && !wrappedLoading) {
+      fetchWrapped(true);
+    } else if (wrappedData) {
+      fetchWrapped(false);
+    }
+  };
+
+  const prefetchWrappedBundle = () => {
+    void import("../components/wrapped/WrappedModal");
+  };
 
   const handleLogout = async () => {
     try {
@@ -245,10 +292,78 @@ export default function ProfilePage() {
 
   return (
     <div className="animate-fadeIn max-w-3xl mx-auto pb-12">
+      {/* 2026 Wrapped Entry Card — Exclusively on Profile Page, matching SoulSync colors */}
+      <motion.div
+        initial={{ opacity: 0, y: 10 }}
+        animate={{ opacity: 1, y: 0 }}
+        onClick={handleOpenWrapped}
+        onMouseEnter={prefetchWrappedBundle}
+        onFocus={prefetchWrappedBundle}
+        role="button"
+        tabIndex={0}
+        onKeyDown={(e) => {
+          if (e.key === "Enter" || e.key === " ") {
+            e.preventDefault();
+            handleOpenWrapped();
+          }
+        }}
+        className="group relative overflow-hidden rounded-[24px] sm:rounded-[32px] p-5 sm:p-6 md:p-7 border border-white/[0.08] hover:border-sp-green/35 bg-gradient-to-r from-sp-green/[0.09] via-white/[0.02] to-purple-500/[0.08] backdrop-blur-md cursor-pointer transition-all duration-300 mb-8"
+      >
+        {/* Ambient hover glow matching SoulSync green + purple */}
+        <div
+          className="pointer-events-none absolute -top-20 -right-14 w-64 h-64 rounded-full blur-3xl opacity-35 group-hover:opacity-75 transition-opacity duration-500"
+          style={{
+            background:
+              "radial-gradient(circle, rgba(29,185,84,0.22) 0%, rgba(168,85,247,0.18) 55%, transparent 100%)",
+          }}
+        />
+        <div
+          className="pointer-events-none absolute -bottom-20 -left-14 w-56 h-56 rounded-full blur-3xl opacity-0 group-hover:opacity-55 transition-opacity duration-500"
+          style={{
+            background:
+              "radial-gradient(circle, rgba(29,185,84,0.18) 0%, transparent 75%)",
+          }}
+        />
+
+        <div className="relative z-10 flex flex-col sm:flex-row sm:items-center justify-between gap-4 sm:gap-6">
+          <div className="space-y-1 min-w-0">
+            <div className="flex items-center gap-2">
+              <span className="w-1.5 h-1.5 rounded-full bg-sp-green shadow-[0_0_8px_#1db954]" />
+              <p className="font-mono text-[10px] sm:text-[11px] tracking-[0.2em] uppercase text-sp-green font-bold">
+                YEAR IN SOUND · 2026
+              </p>
+            </div>
+            <h2 className="font-serif text-2xl sm:text-3xl font-normal tracking-tight text-white leading-tight">
+              Your 2026 Wrapped
+            </h2>
+            <p className="text-xs text-white/50 truncate max-w-md">
+              {wrappedData?.hasData
+                ? `${wrappedData.insights?.totalHoursFormatted || `${wrappedData.totalMinutes.toLocaleString()} mins`} synced · ${wrappedData.listeningPersona.title}`
+                : "Top tracks, listening persona, and interactive 3D sonic orb."}
+            </p>
+          </div>
+
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              handleOpenWrapped();
+            }}
+            className="self-start sm:self-center inline-flex items-center gap-2 px-5 py-2.5 rounded-full bg-white hover:bg-white/90 text-black text-xs font-extrabold tracking-wide transition-all duration-200 group-hover:scale-[1.02] active:scale-[0.98] shrink-0"
+          >
+            <span>Explore 2026</span>
+            <ArrowUpRight
+              size={14}
+              className="transition-transform duration-200 group-hover:translate-x-0.5 group-hover:-translate-y-0.5"
+            />
+          </button>
+        </div>
+      </motion.div>
+
       {/* Profile Header Banner */}
       <div className="relative overflow-hidden rounded-[24px] sm:rounded-[32px] p-5 sm:p-6 md:p-8 border border-white/[0.06] bg-white/[0.01] backdrop-blur-md flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4 sm:gap-6 mb-8">
         <div className="absolute inset-0 bg-gradient-to-tr from-white/[0.01] to-transparent pointer-events-none" />
-        
+
         <div className="flex flex-row items-center gap-4 sm:gap-6 relative z-10 min-w-0 flex-1 w-full sm:w-auto pr-12 sm:pr-0">
           <div className="relative flex-shrink-0">
             {user?.photoURL ? (
@@ -289,7 +404,9 @@ export default function ProfilePage() {
               )}
             </div>
 
-            <p className="text-white/40 text-[11px] sm:text-xs md:text-sm truncate">{user?.email}</p>
+            <p className="text-white/40 text-[11px] sm:text-xs md:text-sm truncate">
+              {user?.email}
+            </p>
           </div>
         </div>
 
@@ -299,7 +416,10 @@ export default function ProfilePage() {
           className="absolute top-4 right-4 sm:top-6 sm:right-6 p-2.5 sm:p-3 rounded-2xl bg-white/[0.04] border border-white/[0.08] hover:bg-white/[0.08] hover:border-white/15 text-white transition-all active:scale-95 z-20 group"
           title="Updates & Announcements"
         >
-          <Bell size={16} className="text-white group-hover:scale-105 transition-transform" />
+          <Bell
+            size={16}
+            className="text-white group-hover:scale-105 transition-transform"
+          />
           {unreadCount > 0 && (
             <span className="absolute top-1.5 right-1.5 z-30 flex h-2 w-2">
               <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-sp-green opacity-75" />
@@ -345,7 +465,10 @@ export default function ProfilePage() {
         <div className="flex items-center justify-between gap-4 relative z-10">
           <div className="space-y-1">
             <h4 className="text-sm font-extrabold text-white flex items-center gap-2">
-              <MessageSquare size={16} className={hasUnreadReply ? "text-violet-400" : "text-sp-green"} />
+              <MessageSquare
+                size={16}
+                className={hasUnreadReply ? "text-violet-400" : "text-sp-green"}
+              />
               SoulSync Support Chat
             </h4>
             <p className="text-[11px] leading-normal max-w-[240px] sm:max-w-xs">
@@ -356,7 +479,8 @@ export default function ProfilePage() {
                 </span>
               ) : (
                 <span className="text-white/50">
-                  Chat directly with our team to report bugs or request features.
+                  Chat directly with our team to report bugs or request
+                  features.
                 </span>
               )}
             </p>
@@ -409,18 +533,7 @@ export default function ProfilePage() {
           <div className="p-6 rounded-[24px] bg-white/[0.01] border border-white/[0.04] text-center mb-8">
             <p className="text-white/20 text-xs">Failed to load listening stats</p>
             <button
-              onClick={() => {
-                setLoading(true);
-                setStatsError(false);
-                api
-                  .getUserStats()
-                  .then((d) => {
-                    setStats(d);
-                    setStatsError(false);
-                  })
-                  .catch(() => setStatsError(true))
-                  .finally(() => setLoading(false));
-              }}
+              onClick={() => fetchStats(true)}
               className="text-sp-green text-xs mt-2 hover:underline"
             >
               Retry Connection
@@ -519,7 +632,9 @@ export default function ProfilePage() {
         <div className="p-6 rounded-[28px] bg-white/[0.01] border border-white/[0.04] space-y-6">
           {/* Languages */}
           <div>
-            <p className="text-[11px] uppercase tracking-wider text-white/30 font-bold mb-3">Languages</p>
+            <p className="text-[11px] uppercase tracking-wider text-white/30 font-bold mb-3">
+              Languages
+            </p>
             {editing ? (
               <div className="flex flex-wrap gap-2">
                 {ALL_LANGUAGES.map((l) => {
@@ -561,7 +676,9 @@ export default function ProfilePage() {
 
           {/* Moods */}
           <div>
-            <p className="text-[11px] uppercase tracking-wider text-white/30 font-bold mb-3">Moods</p>
+            <p className="text-[11px] uppercase tracking-wider text-white/30 font-bold mb-3">
+              Moods
+            </p>
             {editing ? (
               <div className="flex flex-wrap gap-2">
                 {ALL_MOODS.map((m) => {
@@ -601,8 +718,6 @@ export default function ProfilePage() {
         </div>
       </div>
 
-
-
       {/* Logout Button */}
       <button
         onClick={handleLogout}
@@ -611,8 +726,44 @@ export default function ProfilePage() {
         <LogOut size={14} /> Sign Out
       </button>
 
-      <FeedbackModal isOpen={isFeedbackOpen} onClose={() => setIsFeedbackOpen(false)} onRefreshUnread={checkUnreadReplies} />
-      <FeedbackHistoryModal isOpen={isHistoryOpen} onClose={() => setIsHistoryOpen(false)} onRefreshUnread={checkUnreadReplies} />
+      <FeedbackModal
+        isOpen={isFeedbackOpen}
+        onClose={() => setIsFeedbackOpen(false)}
+        onRefreshUnread={checkUnreadReplies}
+      />
+      <FeedbackHistoryModal
+        isOpen={isHistoryOpen}
+        onClose={() => setIsHistoryOpen(false)}
+        onRefreshUnread={checkUnreadReplies}
+      />
+
+      {wrappedOpen && (
+        <Suspense
+          fallback={
+            typeof document !== "undefined"
+              ? createPortal(
+                  <div className="fixed inset-0 z-[9999] bg-sp-black flex flex-col items-center justify-center gap-3 text-white">
+                    <div className="w-8 h-8 rounded-full border-2 border-white/15 border-t-sp-green animate-spin" />
+                    <p className="font-mono text-[11px] uppercase tracking-[0.2em] text-white/50">
+                      OPENING 2026 WRAPPED
+                    </p>
+                  </div>,
+                  document.body,
+                )
+              : null
+          }
+        >
+          <WrappedModal
+            isOpen={wrappedOpen}
+            onClose={() => setWrappedOpen(false)}
+            data={wrappedData}
+            loading={wrappedLoading}
+            error={wrappedError}
+            onRetry={() => fetchWrapped(true)}
+            user={user}
+          />
+        </Suspense>
+      )}
     </div>
   );
 }

@@ -23,6 +23,8 @@ const config: Config = {
       },
       fontFamily: {
         sans: ["Inter", "system-ui", "sans-serif"],
+        serif: ["Newsreader", "Georgia", "serif"],
+        mono: ["JetBrains Mono", "ui-monospace", "SFMono-Regular", "monospace"],
       },
       transitionTimingFunction: {
         'ease-spring': 'cubic-bezier(0.175, 0.885, 0.32, 1.275)',
