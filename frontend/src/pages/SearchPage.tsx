@@ -33,6 +33,7 @@ import { ArtistLinks } from "../components/ui/ArtistLinks";
 import { useAuth } from "../auth/AuthContext";
 import { useApp } from "../context/AppContext";
 import { analytics } from "../services/analytics";
+import { recordSearchClick } from "../api/backend";
 
 type TabType = "all" | "songs" | "albums" | "artists";
 

@@ -216,9 +216,20 @@ export const EXTENDED_PHONETIC_MAP: Record<string, string> = {
   "diljeet dosanjh": "diljit dosanjh",
   badsha: "badshah",
   shreyaghoshal: "shreya ghoshal",
+  // Merged / glued natural language aliases
+  sadsongs: "sad songs",
+  "sad song": "sad songs",
+  lovesongs: "love songs",
+  partysongs: "party songs",
+  latesthits: "latest hits",
+  tamilsongs: "tamil songs",
+  hindisongs: "hindi songs",
+  telugusongs: "telugu songs",
+  punjabisongs: "punjabi songs",
+  englishsongs: "english songs",
   // Natural language aliases
-  "nolan movie": "the odyssey",
-  "nolan new movie": "the odyssey",
+  "nolan movie": "christopher nolan soundtrack",
+  "nolan new movie": "christopher nolan the odyssey",
   "new rajini movie": "coolie",
   "rajini new movie": "coolie",
   "that pushpa song": "pushpa 2",
@@ -261,29 +272,38 @@ export function computeEditDistance(a: string, b: string): number {
 }
 
 /**
- * Correct typos using phonetic map + Levenshtein distance against known vocabulary
+ * Correct typos using phonetic map + word-boundary matching + edit distance against known vocabulary
  */
 export function correctTypoEnhanced(query: string): string {
   const lower = query.trim().toLowerCase();
+  if (!lower) return query;
 
-  // 1. Direct map lookup
+  // 1. Direct exact map lookup
   if (EXTENDED_PHONETIC_MAP[lower]) {
     return EXTENDED_PHONETIC_MAP[lower];
   }
 
-  // 2. Multi-word phrase replacement
+  // 2. Word-boundary phrase replacement (never corrupt substrings like "arabian" -> "arabic kuthuian")
   for (const [wrong, correct] of Object.entries(EXTENDED_PHONETIC_MAP)) {
-    if (lower.includes(wrong)) {
-      return lower.replace(wrong, correct).trim();
+    const escaped = wrong.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const rx = new RegExp(`\\b${escaped}\\b`, "i");
+    if (rx.test(lower)) {
+      return lower.replace(rx, correct).trim();
     }
   }
 
-  // 3. Word-by-word fuzzy matching against target vocabulary
+  // 3. Word-by-word fuzzy matching against expanded artist/song vocabulary
   const vocab = [
-    "anirudh", "arijit", "rahman", "taylor", "swift", "bruno", "mars",
+    "anirudh", "ravichander", "arijit", "singh", "rahman", "shreya", "ghoshal",
+    "taylor", "swift", "bruno", "mars", "weeknd", "sheeran", "bieber", "drake",
+    "billie", "eilish", "sabrina", "carpenter", "olivia", "rodrigo", "ariana",
+    "grande", "coldplay", "eminem", "imagine", "dragons", "chainsmokers",
     "odyssey", "hukum", "katchi", "illuminati", "pushpa", "coolie", "jailer",
-    "rajinikanth", "nolan", "oppenheimer", "interstellar", "aavesham", "kesariya",
-    "diljit", "badshah", "shreya", "lokesh", "atlee", "pritam"
+    "rajinikanth", "nolan", "oppenheimer", "interstellar", "inception",
+    "aavesham", "kesariya", "chaleya", "blinding", "lights", "starboy", "shape",
+    "perfect", "espresso", "believer", "faded", "closer", "despacito", "flowers",
+    "diljit", "dosanjh", "badshah", "lokesh", "atlee", "pritam", "thaman",
+    "yuvan", "harris", "sushin", "sid", "sriram", "prabhas", "vijay", "ajith",
   ];
 
   const words = lower.split(/\s+/);
@@ -291,15 +311,23 @@ export function correctTypoEnhanced(query: string): string {
 
   const correctedWords = words.map((word) => {
     if (word.length <= 3) return word;
+    if (vocab.includes(word)) return word;
 
+    let bestTarget = word;
+    let bestDist = Infinity;
     for (const target of vocab) {
       if (Math.abs(word.length - target.length) <= 2) {
         const dist = computeEditDistance(word, target);
-        if (dist === 1 || (dist === 2 && word.length >= 6)) {
-          changed = true;
-          return target;
+        const maxAllowed = word.length >= 6 ? 2 : 1;
+        if (dist <= maxAllowed && dist < bestDist) {
+          bestDist = dist;
+          bestTarget = target;
         }
       }
+    }
+    if (bestTarget !== word) {
+      changed = true;
+      return bestTarget;
     }
     return word;
   });

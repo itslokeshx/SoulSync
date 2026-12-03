@@ -48,7 +48,7 @@ export const MAJOR_INDIAN_ARTISTS = [
 export const POPULAR_ARTISTS = [...MAJOR_INTERNATIONAL_ARTISTS, ...MAJOR_INDIAN_ARTISTS];
 
 export function popularityScore(playCount: number): number {
-  if (!playCount || playCount <= 0) return 0;
+  if (!playCount || playCount <= 0) return -35; // 0-play uploads are almost always unverified clones
 
   const p = playCount;
   if (p >= 500_000_000)
@@ -70,8 +70,8 @@ export function popularityScore(playCount: number): number {
   else if (p >= 10_000)
     return 8; // 10K+
   else if (p >= 1_000)
-    return 2; // 1K+
-  else return -10; // < 1K = almost certainly fake/cover
+    return 0; // 1K-10K neutral
+  else return -20; // < 1K = almost certainly spam/cover
 }
 
 export function coverPenalty(title: string, rawQueryLower?: string): number {
@@ -100,10 +100,24 @@ export function coverPenalty(title: string, rawQueryLower?: string): number {
     "reprise cover",
     "piano version", // almost always a cover instrument
     "instrumental version", // almost always not the original
+    "8-bit",
+    "16-bit",
+    "emulation",
+    "originally performed by",
+    "in the style of",
+    "music box",
+    "lullaby",
+    "sleep version",
+    "ringtone",
+    "ambient version",
+    "karaoke version",
   ];
 
   for (const kw of HARD_KEYWORDS) {
-    if (title.includes(kw)) return -100; // instant burial
+    if (title.includes(kw)) {
+      if (rawQueryLower && rawQueryLower.includes(kw)) continue;
+      return -120; // instant burial unless explicitly requested
+    }
   }
 
   // SOFT PENALTY — suspicious but might be original (e.g. an artist whose style IS lofi)
@@ -166,6 +180,15 @@ export const BLACKLISTED_LABELS = [
   "karaoke hits",
   "piano dreams",
   "relaxing covers",
+  "8-bit arcade",
+  "arcade player",
+  "stillsilent",
+  "teardrops in the distance",
+  "enmity nyhc",
+  "sound tower",
+  "midnight library",
+  "music box",
+  "lullaby",
 ];
 
 // ── Original-release markers (title keywords) ──────────────────

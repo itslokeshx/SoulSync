@@ -2,9 +2,12 @@ import {
   searchSongs,
   searchAlbums,
   searchArtists,
+  searchCatalogSongs,
   normalizeSongsToCanonical,
+  isSpamOrLabelArtist,
   JioSaavnSong,
 } from "./jiosaavn.js";
+import { deduplicateResults } from "./searchRanker.js";
 import { redisGet, redisSet } from "./redis.js";
 import { ARTIST_DICT } from "../data/artistDictionary.js";
 import { BLACKLISTED_LABELS } from "./scoringUtils.js";
@@ -90,9 +93,6 @@ const PROJECT_DICT: Record<
 > = {
   odyssey: { movie: "The Odyssey", isRecent: true },
   "the odyssey": { movie: "The Odyssey", isRecent: true },
-  "nolan movie": { movie: "The Odyssey", isRecent: true },
-  "nolan new movie": { movie: "The Odyssey", isRecent: true },
-  "christopher nolan": { movie: "The Odyssey", isRecent: true },
   coolie: { movie: "Coolie", actor: "rajinikanth", isRecent: true },
   leo: { movie: "Leo", actor: "vijay", isRecent: true },
   jailer: { movie: "Jailer", actor: "rajinikanth", isRecent: true },
@@ -379,11 +379,9 @@ export function parseQuery(raw: string): ParsedQuery {
 
   // ── 0. Director Detection ──
   for (const [key, d] of Object.entries(DIRECTOR_DICT)) {
-    if (lower.includes(key)) {
+    const escapedKey = key.replace(/[-\/\\^$*+?.()|[\]{}]/g, "\\$&");
+    if (new RegExp(`\\b${escapedKey}\\b`, "i").test(lower)) {
       director = d.name;
-      if (!movie && d.movies.length > 0) {
-        movie = d.movies[0]; // primary latest movie
-      }
       break;
     }
   }
@@ -581,8 +579,13 @@ export function parseQuery(raw: string): ParsedQuery {
       if (director) {
         const dObj = DIRECTOR_DICT[director.toLowerCase()] || Object.values(DIRECTOR_DICT).find(d => d.name === director);
         if (dObj) {
-          dObj.movies.forEach(m => expandedQueries.push(`${m} soundtrack`, `${m} songs`));
-          dObj.topComposers.forEach(c => expandedQueries.push(`${c} ${director}`));
+          const wantsOdyssey = /\b(odyssey|odessy|odysey|2026)\b/i.test(lower);
+          const moviesToUse = wantsOdyssey
+            ? dObj.movies
+            : dObj.movies.filter((m) => m.toLowerCase() !== "the odyssey");
+          dObj.topComposers.forEach((c) => expandedQueries.push(`${c} ${moviesToUse[0] || ""}`.trim()));
+          moviesToUse.slice(0, 3).forEach((m) => expandedQueries.push(`${m} soundtrack`, `${m} songs`));
+          dObj.topComposers.forEach((c) => expandedQueries.push(`${c} best`));
         } else {
           expandedQueries.push(`${director} movie soundtrack`, `${director} songs`);
         }
@@ -841,24 +844,41 @@ export function scoreSong(song: JioSaavnSong, parsed: ParsedQuery): ScoredSong {
     }
   }
 
-  // ═══ POPULARITY BOOST ═══
+  // ═══ POPULARITY BOOST / SPAM DAMPING ═══
   const playCount = (song as any).play_count || (song as any).playCount || 0;
-  if (playCount > 50_000_000) {
-    score += 50;
+  if (playCount <= 0) {
+    score -= 60;
+    reasons.push("zero_plays_penalty");
+  } else if (playCount > 50_000_000) {
+    score += 55;
     reasons.push("mega_hit");
   } else if (playCount > 10_000_000) {
-    score += 35;
+    score += 40;
     reasons.push("very_popular");
   } else if (playCount > 1_000_000) {
-    score += 15;
-  } else if (playCount > 0 && playCount < 10_000) {
-    score -= 15;
+    score += 20;
+  } else if (playCount < 1_000) {
+    score -= 35;
     reasons.push("low_plays_penalty");
+  } else if (playCount < 10_000) {
+    score -= 10;
   }
 
-  // ═══ LABEL MATCHING ═══
+  const songLangLower = (song.language || "").toLowerCase();
+  if (
+    songLangLower === "instrumental" &&
+    parsed.entities.format !== "bgm" &&
+    !/\b(instrumental|bgm|piano|theme|karaoke|ost)\b/i.test(queryLower)
+  ) {
+    score -= 90;
+    reasons.push("instrumental_spam_penalty");
+  }
+
+  // ═══ LABEL & PUBLISHER MATCHING ═══
   const labelLower = (song.label || "").toLowerCase();
-  if (BLACKLISTED_LABELS.some((l) => labelLower.includes(l))) {
+  if (
+    BLACKLISTED_LABELS.some((l) => labelLower.includes(l) || allArtistStr.includes(l))
+  ) {
     score -= 250;
     reasons.push("blacklisted_label_penalty");
   } else if (OFFICIAL_LABELS.some((l) => labelLower.includes(l))) {
@@ -936,7 +956,7 @@ export async function enhancedSearch(
   total: number;
   displayContext: string;
 }> {
-  const ck = `search:v11:${normalizeSearchKey(query)}:${type}`;
+  const ck = `search:v12:${normalizeSearchKey(query)}:${type}`;
 
   const l1 = l1Get(ck);
   if (l1) return l1;
@@ -963,10 +983,11 @@ export async function enhancedSearch(
     }
   }
 
-  const [songSettled, albumSettled, artistSettled] = await Promise.allSettled([
+  const [songSettled, catalogHits, albumSettled, artistSettled] = await Promise.allSettled([
     Promise.allSettled(
       primaryQueries.map((q) => searchSongs(q, Math.min(limit, 30))),
     ),
+    searchCatalogSongs([parsed.normalizedQuery, ...primaryQueries], 25),
     searchAlbums(query, 12),
     searchArtists(query, 10),
   ]);
@@ -978,9 +999,14 @@ export async function enhancedSearch(
       }
     }
   }
+  if (catalogHits.status === "fulfilled" && Array.isArray(catalogHits.value)) {
+    allResults.push(...(catalogHits.value as any));
+  }
 
   if (albumSettled.status === "fulfilled") albums = albumSettled.value || [];
-  if (artistSettled.status === "fulfilled") artists = artistSettled.value || [];
+  if (artistSettled.status === "fulfilled") {
+    artists = (artistSettled.value || []).filter((a: any) => !isSpamOrLabelArtist(a?.name || a?.title || ""));
+  }
 
   const seen = new Set<string>();
   const dedupedRaw: JioSaavnSong[] = [];
@@ -990,7 +1016,8 @@ export async function enhancedSearch(
       dedupedRaw.push(s);
     }
   }
-  const deduped = (normalizeSongsToCanonical(dedupedRaw) as unknown) as JioSaavnSong[];
+  const canonical = normalizeSongsToCanonical(dedupedRaw);
+  const deduped = (deduplicateResults(canonical as any) as unknown) as JioSaavnSong[];
   let scored = deduped.map((s) => scoreSong(s, parsed));
   scored.sort((a, b) => b.relevanceScore - a.relevanceScore);
 
@@ -1012,7 +1039,8 @@ export async function enhancedSearch(
         }
       }
     }
-    scored = deduped.map((s) => scoreSong(s, parsed));
+    const reDeduped = (deduplicateResults(deduped as any) as unknown) as JioSaavnSong[];
+    scored = reDeduped.map((s) => scoreSong(s, parsed));
     scored.sort((a, b) => b.relevanceScore - a.relevanceScore);
   }
 

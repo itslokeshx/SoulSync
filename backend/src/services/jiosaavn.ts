@@ -174,6 +174,7 @@ export interface Song {
   language: string;
   year: string;
   releaseDate?: string;
+  label?: string;
   streamUrl: string | null;
   downloadUrl: Array<{ quality: string; url: string }> | null;
   playCount: number;
@@ -512,6 +513,7 @@ export function normalizeSongToCanonical(raw: any): Song | null {
     language: String(raw.language || mi.language || "").toLowerCase(),
     year: String(raw.year || ""),
     releaseDate: releaseDateRaw ? String(releaseDateRaw) : undefined,
+    label: decodeHtmlEntities(String(raw.label || mi.label || "")).trim(),
     streamUrl,
     downloadUrl: resolvedDownloadUrl,
     playCount,
@@ -602,6 +604,87 @@ export async function getTopCatalogSongsByLanguages(
       .limit(limit)
       .lean();
     return anyDocs.map((d) => catalogDocToSong(d)).filter((s): s is Song => Boolean(s));
+  } catch {
+    return [];
+  }
+}
+
+export async function searchCatalogSongs(
+  queries: string[],
+  limit = 30,
+): Promise<Song[]> {
+  if (SongCatalog.db?.readyState !== 1) return [];
+  const cleanQueries = queries
+    .map((q) => (q || "").trim())
+    .filter((q) => q.length >= 2);
+  if (cleanQueries.length === 0) return [];
+
+  const runSearch = async (): Promise<Song[]> => {
+    const primary = cleanQueries[0];
+    const seenIds = new Set<string>();
+    const collectedDocs: any[] = [];
+
+    // 1. Fast MongoDB $text lookup across primary + expanded queries
+    try {
+      const textQuery = Array.from(
+        new Set(cleanQueries.slice(0, 3).join(" ").split(/\s+/).filter((w) => w.length >= 2)),
+      ).join(" ");
+      if (textQuery) {
+        const textDocs = await SongCatalog.find(
+          { $text: { $search: textQuery } },
+          { score: { $meta: "textScore" } },
+        )
+          .sort({ playCount: -1, score: { $meta: "textScore" } })
+          .limit(limit)
+          .lean();
+        for (const doc of textDocs) {
+          if (doc?.songId && !seenIds.has(doc.songId)) {
+            seenIds.add(doc.songId);
+            collectedDocs.push(doc);
+          }
+        }
+      }
+    } catch {
+      // $text index may still be building on first boot; fall through to regex fallback
+    }
+
+    // 2. Multi-token AND regex lookup for exact phrases / partial matches / typos
+    if (collectedDocs.length < 10) {
+      const tokens = primary
+        .split(/\s+/)
+        .map((t) => t.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"))
+        .filter((t) => t.length >= 2)
+        .slice(0, 4);
+
+      if (tokens.length > 0) {
+        const andConditions = tokens.map((tok) => {
+          const rx = new RegExp(tok, "i");
+          return { $or: [{ name: rx }, { primaryArtists: rx }, { album: rx }] };
+        });
+        const regexDocs = await SongCatalog.find({ $and: andConditions })
+          .sort({ playCount: -1 })
+          .limit(limit)
+          .lean();
+        for (const doc of regexDocs) {
+          if (doc?.songId && !seenIds.has(doc.songId)) {
+            seenIds.add(doc.songId);
+            collectedDocs.push(doc);
+          }
+        }
+      }
+    }
+
+    return collectedDocs
+      .map((d) => catalogDocToSong(d))
+      .filter((s): s is Song => Boolean(s))
+      .slice(0, limit);
+  };
+
+  try {
+    return await Promise.race([
+      runSearch(),
+      new Promise<Song[]>((resolve) => setTimeout(() => resolve([]), 1500)),
+    ]);
   } catch {
     return [];
   }
@@ -788,6 +871,56 @@ export async function searchAlbums(query: string, limit = 50): Promise<any[]> {
   }));
 }
 
+const SPAM_OR_LABEL_ARTIST_PATTERNS = [
+  "super cassettes",
+  "t-series",
+  "sony music",
+  "zee music",
+  "saregama",
+  "tips official",
+  "speed records",
+  "luxebeats",
+  "magic records",
+  "soave records",
+  "17diamonds",
+  "vibe network",
+  "vibes network",
+  "8-bit arcade",
+  "arcade player",
+  "enmity nyhc",
+  "sound tower",
+  "midnight library",
+  "piano dreams",
+  "cover kingdom",
+  "karaoke hits",
+  "relaxing covers",
+  "stillsilent",
+];
+
+const SONG_TITLE_MIRROR_NAMES = new Set([
+  "shape of you",
+  "blinding lights",
+  "the blinding lights",
+  "despacito",
+  "starboy",
+  "levitating",
+  "anti-hero",
+  "kesariya",
+  "tum hi ho",
+  "believer",
+  "faded",
+  "closer",
+  "espresso",
+]);
+
+export function isSpamOrLabelArtist(rawName: string): boolean {
+  const lower = decodeHtmlEntities(rawName || "").trim().toLowerCase();
+  if (!lower) return true;
+  if (SPAM_OR_LABEL_ARTIST_PATTERNS.some((p) => lower.includes(p))) return true;
+  if (SONG_TITLE_MIRROR_NAMES.has(lower)) return true;
+  return false;
+}
+
 export function rankArtists(query: string, artists: any[]): any[] {
   if (!Array.isArray(artists) || artists.length <= 1) return artists || [];
   const qLower = (query || "").trim().toLowerCase();
@@ -797,6 +930,22 @@ export function rankArtists(query: string, artists: any[]): any[] {
     const rawName = decodeHtmlEntities(a.name || a.title || "").trim();
     const nameLower = rawName.toLowerCase();
     let score = 0;
+
+    if (isSpamOrLabelArtist(rawName)) {
+      score -= 140;
+    }
+
+    const imgUrl = Array.isArray(a.image)
+      ? String(a.image[0]?.url || a.image[0]?.link || "")
+      : String(a.image || "");
+    if (!imgUrl || imgUrl.includes("artist-default") || imgUrl.includes("/placeholder")) {
+      score -= 30;
+    }
+
+    const followers = Number(a.follower_count || a.followers || 0);
+    if (followers > 0) {
+      score += Math.min(45, Math.round(Math.log10(followers + 1) * 7));
+    }
 
     const isCombined =
       /[|/&,]|\b(feat|ft|featuring)\b/i.test(rawName) ||

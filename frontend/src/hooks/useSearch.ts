@@ -1,6 +1,7 @@
 import { useState, useEffect, useRef, useCallback } from "react";
 import { useDebounce } from "use-debounce";
 import { api } from "../api/backend";
+import { useAuth } from "../auth/AuthContext";
 
 export interface SmartSearchResult {
   songs: any[];

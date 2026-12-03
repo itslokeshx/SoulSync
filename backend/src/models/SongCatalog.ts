@@ -47,6 +47,11 @@ const SongCatalogSchema = new Schema<ISongCatalog>(
   { timestamps: true },
 );
 
+SongCatalogSchema.index(
+  { name: "text", primaryArtists: "text", album: "text" },
+  { default_language: "none", background: true },
+);
+
 export const SongCatalog = mongoose.model<ISongCatalog>(
   "SongCatalog",
   SongCatalogSchema,

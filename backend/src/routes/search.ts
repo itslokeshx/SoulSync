@@ -1,15 +1,17 @@
 import { Router, Response } from "express";
-import { enhancedSearch } from "../services/searchEnhancer.js";
+import { enhancedSearch, parseQuery } from "../services/searchEnhancer.js";
 import {
   Song,
   normalizeSongToCanonical,
   normalizeSongsToCanonical,
   searchSongsHybrid,
   searchSongs,
+  searchCatalogSongs,
   searchAll,
   searchAlbums,
   searchArtists,
   rankArtists,
+  isSpamOrLabelArtist,
   fetchArtistSongs,
   fetchAlbumSongs,
   fetchSongById,
@@ -49,7 +51,7 @@ router.get("/", softAuth, async (req: SoftAuthRequest, res: Response): Promise<v
   }
 
   const userId = req.userId;
-  const cacheKey = `search:v8:${q.toLowerCase()}:${lang}:${userId || "guest"}`;
+  const cacheKey = `search:v9:${q.toLowerCase()}:${lang}:${userId || "guest"}`;
   try {
     const hit = await redisGet(cacheKey);
     if (hit) {
@@ -68,32 +70,68 @@ router.get("/", softAuth, async (req: SoftAuthRequest, res: Response): Promise<v
   markUserQueryStart();
   try {
     const result = await cache.singleFlight(cacheKey, async () => {
-      const { queries, knownArtist } = buildSearchQueries(q);
-      const [primaryQuery, ...fallbackQueries] = queries;
-      // Phase 0: Inject pinned songs for known queries ───────────────
-      // These are real JioSaavn IDs that wrapper search never surfaces
-      // (e.g. Ed Sheeran's "Shape of You" is buried by covers).
-      // Fetched directly by ID — always in the pool before ranking.
-      const pinnedIds = getKnownSongIds(q);
-      const pinnedSongs = pinnedIds.length
-        ? await fetchSongsByIds(pinnedIds)
-        : [];
-      // Phase 1: all in parallel ─────────────────────────────────────
-      // hybridRes     → direct jiosaavn.com (popularity-ranked)
-      // fallbackRes   → wrapper /search/songs (covers, regional)
-      // allRes        → wrapper /search (artists + albums + top query songs)
-      // artistRes     → wrapper /search/artists (accurate artist IDs)
-      // directAlbumRes→ wrapper /search/albums (50+ discography albums)
-      const [hybridRes, fallbackRes, allRes, artistRes, directAlbumRes] =
-        await Promise.allSettled([
-          searchSongsHybrid(primaryQuery, 50, knownArtist),
-          Promise.allSettled(
-            fallbackQueries.slice(0, 2).map((fq) => searchSongs(fq, 30)),
-          ),
-          searchAll(q),
-          searchArtists(q, 8),
-          searchAlbums(q, 50),
-        ]);
+      const parsed = parseQuery(q);
+      const { queries, knownArtist } = buildSearchQueries(parsed.normalizedQuery || q);
+      const effectiveArtist = knownArtist || parsed.entities.artist || null;
+
+      const isSemanticIntent = [
+        "director_songs",
+        "actor_songs",
+        "movie_songs",
+        "mood_playlist",
+        "bgm_search",
+        "language_top",
+        "era_songs",
+      ].includes(parsed.intent);
+
+      // Build deduplicated query list prioritizing semantic expansions when applicable
+      const combinedQueries = Array.from(
+        new Set(
+          (isSemanticIntent
+            ? [...parsed.expandedQueries, ...queries]
+            : [...queries, ...parsed.expandedQueries]
+          )
+            .map((s) => s.trim())
+            .filter(Boolean),
+        ),
+      );
+      const primaryQuery = combinedQueries[0] || q;
+      const fallbackQueries = combinedQueries.slice(1, 4);
+
+      // Phase 0: Inject verified IDs across original query, normalized query, & resolved entities
+      const pinnedIds = Array.from(
+        new Set([
+          ...getKnownSongIds(q),
+          ...getKnownSongIds(parsed.normalizedQuery),
+          ...(parsed.entities.artist ? getKnownSongIds(parsed.entities.artist) : []),
+          ...(parsed.entities.director ? getKnownSongIds(parsed.entities.director) : []),
+          ...(parsed.entities.movie ? getKnownSongIds(parsed.entities.movie) : []),
+        ]),
+      ).slice(0, 8);
+
+      const entityQueryTarget =
+        parsed.entities.artist || parsed.entities.movie || primaryQuery;
+
+      // Phase 1: all upstream + local SongCatalog sources in parallel
+      const [
+        pinnedRes,
+        hybridRes,
+        fallbackRes,
+        catalogRes,
+        allRes,
+        artistRes,
+        directAlbumRes,
+      ] = await Promise.allSettled([
+        pinnedIds.length ? fetchSongsByIds(pinnedIds) : Promise.resolve([]),
+        searchSongsHybrid(primaryQuery, 50, effectiveArtist),
+        fallbackQueries.length > 0
+          ? Promise.allSettled(fallbackQueries.map((fq) => searchSongs(fq, 30)))
+          : Promise.resolve([]),
+        searchCatalogSongs([q, parsed.normalizedQuery, primaryQuery, ...fallbackQueries], 35),
+        searchAll(entityQueryTarget),
+        searchArtists(parsed.entities.artist || q, 8),
+        searchAlbums(parsed.entities.movie || entityQueryTarget, 50),
+      ]);
 
       const rawSongs: any[] = [];
       const seenIds = new Set<string>();
@@ -107,9 +145,8 @@ router.get("/", softAuth, async (req: SoftAuthRequest, res: Response): Promise<v
         }
       };
 
-      // Always add pinned songs first so they're guaranteed in the pool
-      addSongs(pinnedSongs);
-
+      if (pinnedRes.status === "fulfilled") addSongs(pinnedRes.value);
+      if (catalogRes.status === "fulfilled") addSongs(catalogRes.value);
       if (hybridRes.status === "fulfilled") addSongs(hybridRes.value);
       if (fallbackRes.status === "fulfilled") {
         for (const r of fallbackRes.value) {
@@ -120,211 +157,264 @@ router.get("/", softAuth, async (req: SoftAuthRequest, res: Response): Promise<v
 
       // Merge albums from searchAll + searchAlbums
       const albumMap = new Map<string, any>();
-    const allResAlbums = allRes.status === "fulfilled" ? allRes.value.albums : [];
-    const directAlbums = directAlbumRes.status === "fulfilled" ? directAlbumRes.value : [];
+      const allResAlbums = allRes.status === "fulfilled" ? allRes.value.albums : [];
+      const directAlbums = directAlbumRes.status === "fulfilled" ? directAlbumRes.value : [];
 
-    for (const alb of [...allResAlbums, ...directAlbums]) {
-      const id = String(alb.id || "");
-      if (id && !albumMap.has(id)) {
-        albumMap.set(id, {
-          ...alb,
-          name: decodeHtmlEntities(alb.name || alb.title || ""),
-          primaryArtists: decodeHtmlEntities(alb.primaryArtists || alb.artist || "Various Artists")
-        });
-      }
-    }
-
-    const tempAlbums = Array.from(albumMap.values());
-
-    // Enrich artists from top album & song primary artists first
-    const extractedNames = new Set<string>();
-    for (const alb of tempAlbums.slice(0, 5)) {
-      const names = (alb.primaryArtists || alb.artist || "").split(",");
-      for (const n of names) {
-        const cleanN = n.trim();
-        if (cleanN && cleanN !== "Various Artists" && cleanN !== "Unknown Artist") {
-          extractedNames.add(cleanN);
+      for (const alb of [...allResAlbums, ...directAlbums]) {
+        const id = String(alb.id || "");
+        if (id && !albumMap.has(id)) {
+          albumMap.set(id, {
+            ...alb,
+            name: decodeHtmlEntities(alb.name || alb.title || ""),
+            primaryArtists: decodeHtmlEntities(
+              alb.primaryArtists || alb.artist || "Various Artists",
+            ),
+          });
         }
       }
-    }
-    for (const s of rawSongs.slice(0, 5)) {
-      const names = (s.primaryArtists || s.artist || "").split(",");
-      for (const n of names) {
-        const cleanN = n.trim();
-        if (cleanN && cleanN !== "Various Artists" && cleanN !== "Unknown Artist") {
-          extractedNames.add(cleanN);
-        }
-      }
-    }
 
-    // Always fetch official artist cards for extracted soundtrack artists first
-    const verifiedSoundtrackArtists: any[] = [];
-    if (extractedNames.size > 0) {
-      try {
-        const extraArtistRes = await Promise.allSettled(
-          Array.from(extractedNames).slice(0, 4).map((name) => searchArtists(name, 2))
-        );
-        for (const r of extraArtistRes) {
-          if (r.status === "fulfilled" && Array.isArray(r.value) && r.value.length > 0) {
-            const first = r.value[0];
-            if (first && first.id) verifiedSoundtrackArtists.push(first);
+      const tempAlbums = Array.from(albumMap.values());
+
+      // Enrich artists from top album & song primary artists (filtering labels/spam)
+      const extractedNames = new Set<string>();
+      for (const alb of tempAlbums.slice(0, 5)) {
+        const names = (alb.primaryArtists || alb.artist || "").split(",");
+        for (const n of names) {
+          const cleanN = n.trim();
+          if (
+            cleanN &&
+            cleanN !== "Various Artists" &&
+            cleanN !== "Unknown Artist" &&
+            !isSpamOrLabelArtist(cleanN)
+          ) {
+            extractedNames.add(cleanN);
           }
         }
-      } catch {}
-    }
-
-    // Function to extract canonical base name (e.g. "Anirudh Ravichander" from "Anirudh Ravichander Feat. Dhanush")
-    const getCanonicalArtistName = (name: string): string => {
-      if (!name) return "";
-      return decodeHtmlEntities(name)
-        .replace(/\s*feat\..*$/i, "")
-        .replace(/\s*ft\..*$/i, "")
-        .replace(/\s*featuring.*$/i, "")
-        .replace(/\s*&.*$/i, "")
-        .replace(/\s*x\s+.*$/i, "")
-        .replace(/\s*,.*$/i, "")
-        .trim()
-        .toLowerCase();
-    };
-
-    const artistMap = new Map<string, any>();
-    const seenCanonicalArtists = new Set<string>();
-
-    const addArtistIfClean = (a: any, isExtracted = false) => {
-      const id = String(a.id || "");
-      if (!id || artistMap.has(id)) return false;
-
-      const rawName = decodeHtmlEntities(a.name || a.title || "").trim();
-      if (!rawName) return false;
-
-      const canonicalBase = getCanonicalArtistName(rawName);
-      const isFeatVariant = /\b(feat|ft|featuring|&)\b/i.test(rawName);
-
-      // Discard "Feat. X & Y" sub-variant junk cards if the main artist is already present
-      if (isFeatVariant && seenCanonicalArtists.has(canonicalBase)) {
-        return false;
+      }
+      for (const s of rawSongs.slice(0, 5)) {
+        const names = (s.primaryArtists || s.artist || "").split(",");
+        for (const n of names) {
+          const cleanN = n.trim();
+          if (
+            cleanN &&
+            cleanN !== "Various Artists" &&
+            cleanN !== "Unknown Artist" &&
+            !isSpamOrLabelArtist(cleanN)
+          ) {
+            extractedNames.add(cleanN);
+          }
+        }
       }
 
-      // Check query relevance if not explicitly extracted
-      if (!isExtracted) {
-        const qLower = q.toLowerCase().trim();
-        const aNameLower = rawName.toLowerCase();
-        const isExactOrPrefix = aNameLower === qLower || aNameLower.startsWith(qLower) || qLower.startsWith(aNameLower);
-        const isExtractedMatch = extractedNames.has(rawName) || extractedNames.has(canonicalBase);
+      // Always fetch official artist cards for extracted soundtrack artists first
+      const verifiedSoundtrackArtists: any[] = [];
+      if (extractedNames.size > 0) {
+        try {
+          const extraArtistRes = await Promise.allSettled(
+            Array.from(extractedNames)
+              .slice(0, 4)
+              .map((name) => searchArtists(name, 2)),
+          );
+          for (const r of extraArtistRes) {
+            if (r.status === "fulfilled" && Array.isArray(r.value) && r.value.length > 0) {
+              const first = r.value[0];
+              if (first && first.id && !isSpamOrLabelArtist(first.name || first.title || "")) {
+                verifiedSoundtrackArtists.push(first);
+              }
+            }
+          }
+        } catch {}
+      }
 
-        if (!isExactOrPrefix && !isExtractedMatch) {
+      // Function to extract canonical base name (e.g. "Anirudh Ravichander" from "Anirudh Ravichander Feat. Dhanush")
+      const getCanonicalArtistName = (name: string): string => {
+        if (!name) return "";
+        return decodeHtmlEntities(name)
+          .replace(/\s*feat\..*$/i, "")
+          .replace(/\s*ft\..*$/i, "")
+          .replace(/\s*featuring.*$/i, "")
+          .replace(/\s*&.*$/i, "")
+          .replace(/\s*x\s+.*$/i, "")
+          .replace(/\s*,.*$/i, "")
+          .trim()
+          .toLowerCase();
+      };
+
+      const artistMap = new Map<string, any>();
+      const seenCanonicalArtists = new Set<string>();
+
+      const addArtistIfClean = (a: any, isExtracted = false) => {
+        const id = String(a.id || "");
+        if (!id || artistMap.has(id)) return false;
+
+        const rawName = decodeHtmlEntities(a.name || a.title || "").trim();
+        if (!rawName || isSpamOrLabelArtist(rawName)) return false;
+
+        const canonicalBase = getCanonicalArtistName(rawName);
+        const isFeatVariant = /\b(feat|ft|featuring|&)\b/i.test(rawName);
+
+        // Discard "Feat. X & Y" sub-variant junk cards if the main artist is already present
+        if (isFeatVariant && seenCanonicalArtists.has(canonicalBase)) {
           return false;
         }
-      }
 
-      seenCanonicalArtists.add(canonicalBase);
-      artistMap.set(id, { ...a, name: rawName });
-      return true;
-    };
+        // Check query relevance if not explicitly extracted
+        if (!isExtracted) {
+          const qLower = (parsed.normalizedQuery || q).toLowerCase().trim();
+          const aNameLower = rawName.toLowerCase();
+          const isExactOrPrefix =
+            aNameLower === qLower ||
+            aNameLower.startsWith(qLower) ||
+            qLower.startsWith(aNameLower);
+          const isExtractedMatch =
+            extractedNames.has(rawName) || extractedNames.has(canonicalBase);
 
-    // Add verified soundtrack primary artists FIRST
-    for (const a of verifiedSoundtrackArtists) {
-      addArtistIfClean(a, true);
-    }
-
-    const allResArtists =
-      allRes.status === "fulfilled" ? allRes.value.artists : [];
-    const directArtists: any[] =
-      artistRes.status === "fulfilled" ? artistRes.value : [];
-
-    for (const a of [...allResArtists, ...directArtists]) {
-      addArtistIfClean(a, false);
-    }
-
-    // Fallback if strict filter yields < 2 artists
-    if (artistMap.size < 2) {
-      for (const a of [...allResArtists, ...directArtists]) {
-        const id = String(a.id || "");
-        if (id && !artistMap.has(id)) {
-          artistMap.set(id, { ...a, name: decodeHtmlEntities(a.name || a.title || "") });
-        }
-      }
-    }
-
-    const rankedArtistsList = rankArtists(q, Array.from(artistMap.values()));
-    const artists = rankedArtistsList.slice(0, 8);
-
-    // If top artist exists, fetch top artist's dedicated discography albums and merge them!
-    if (artists.length > 0) {
-      try {
-        const topArtistDetails = await getArtistDetails(String(artists[0].id)).catch(() => null);
-        const artistAlbums = topArtistDetails?.albums || topArtistDetails?.top_albums || [];
-        for (const alb of artistAlbums) {
-          const id = String(alb.id || "");
-          if (id && !albumMap.has(id)) {
-            albumMap.set(id, {
-              id,
-              name: decodeHtmlEntities(alb.name || alb.title || ""),
-              image: Array.isArray(alb.image)
-                ? alb.image.find((i: any) => i.quality === "500x500")?.url || alb.image[alb.image.length - 1]?.url || "/placeholder.png"
-                : typeof alb.image === "string" ? alb.image : "/placeholder.png",
-              year: String(alb.year || ""),
-              primaryArtists: decodeHtmlEntities(alb.artist || alb.primaryArtists || artists[0].name || "Various Artists"),
-              url: alb.url || ""
-            });
+          if (!isExactOrPrefix && !isExtractedMatch) {
+            return false;
           }
         }
-      } catch {}
-    }
 
-    const albums = Array.from(albumMap.values()).slice(0, 50);
+        seenCanonicalArtists.add(canonicalBase);
+        artistMap.set(id, { ...a, name: rawName });
+        return true;
+      };
 
-    let userContext: any = undefined;
-    if (userId) {
-      try {
-        const [tasteProfile, userDoc] = await Promise.all([
-          getTasteProfile(userId),
-          User.findById(userId).select("likedSongs preferences").lean(),
-        ]);
-        userContext = {
-          favoriteArtists: new Set((tasteProfile?.artists || []).map((a: any) => a.artistName.toLowerCase())),
-          preferredLanguages: new Set([
-            ...(tasteProfile?.languages || []).map((l: any) => l.language.toLowerCase()),
-            ...(userDoc?.preferences?.languages || []).map((l: string) => l.toLowerCase()),
-          ]),
-          likedSongIds: new Set((userDoc?.likedSongs || []).map((s: any) => s.songId).filter(Boolean)),
-        };
-      } catch {}
-    }
+      // Add verified soundtrack primary artists FIRST
+      for (const a of verifiedSoundtrackArtists) {
+        addArtistIfClean(a, true);
+      }
 
-    const normalized = normalizeSongsToCanonical(rawSongs);
-    const deduped = dedupSongs(normalized as RankedSong[]) as Song[];
-    const ranked = rankSongs(
-      deduped as RankedSong[],
-      q,
-      lang || undefined,
-      knownArtist ?? undefined,
-      userContext,
-    ) as Song[];
-    // Cache the full ranked pool (up to 100) so any future request can get its own limit
-    const allSongs = ranked.slice(0, 100);
-    const songs = allSongs.slice(0, limit);
+      const allResArtists =
+        allRes.status === "fulfilled" ? allRes.value.artists : [];
+      const directArtists: any[] =
+        artistRes.status === "fulfilled" ? artistRes.value : [];
 
-    const relatedSearches = generateRelatedSearches(q, artists, songs);
+      for (const a of [...allResArtists, ...directArtists]) {
+        addArtistIfClean(a, false);
+      }
 
-    const result = {
-      query: q,
-      songs: allSongs, // cache full pool
-      artists,
-      albums,
-      topResult: allSongs[0] ?? null,
-      total: allSongs.length,
-      parsedIntent: { displayContext: `Results for "${q}"` },
-      relatedSearches,
-    };
+      // Fallback only with non-spam artists if strict filter yields < 2 artists
+      if (artistMap.size < 2) {
+        for (const a of [...allResArtists, ...directArtists]) {
+          const id = String(a.id || "");
+          const rawName = decodeHtmlEntities(a.name || a.title || "").trim();
+          if (id && rawName && !artistMap.has(id) && !isSpamOrLabelArtist(rawName)) {
+            artistMap.set(id, { ...a, name: rawName });
+          }
+        }
+      }
 
-    // Only cache non-empty results so transient upstream blips never poison Redis
-    if (allSongs.length > 0 || artists.length > 0 || albums.length > 0) {
-      const wordCount = q.trim().split(/\s+/).length;
-      const ttl = wordCount <= 2 ? 3600 : wordCount >= 5 ? 180 : 600;
-      await redisSet(cacheKey, JSON.stringify(result), ttl).catch(() => {});
-    }
-    return result;
+      const rankedArtistsList = rankArtists(
+        parsed.entities.artist || parsed.normalizedQuery || q,
+        Array.from(artistMap.values()),
+      );
+      const artists = rankedArtistsList.slice(0, 8);
+
+      // If top artist exists, fetch top artist's dedicated discography albums and merge them!
+      if (artists.length > 0) {
+        try {
+          const topArtistDetails = await getArtistDetails(String(artists[0].id)).catch(() => null);
+          const artistAlbums = topArtistDetails?.albums || topArtistDetails?.top_albums || [];
+          for (const alb of artistAlbums) {
+            const id = String(alb.id || "");
+            if (id && !albumMap.has(id)) {
+              albumMap.set(id, {
+                id,
+                name: decodeHtmlEntities(alb.name || alb.title || ""),
+                image: Array.isArray(alb.image)
+                  ? alb.image.find((i: any) => i.quality === "500x500")?.url ||
+                    alb.image[alb.image.length - 1]?.url ||
+                    "/placeholder.png"
+                  : typeof alb.image === "string"
+                    ? alb.image
+                    : "/placeholder.png",
+                year: String(alb.year || ""),
+                primaryArtists: decodeHtmlEntities(
+                  alb.artist || alb.primaryArtists || artists[0].name || "Various Artists",
+                ),
+                url: alb.url || "",
+              });
+            }
+          }
+        } catch {}
+      }
+
+      const albums = Array.from(albumMap.values()).slice(0, 50);
+
+      let userContext: any = undefined;
+      if (userId) {
+        try {
+          const [tasteProfile, userDoc] = await Promise.all([
+            getTasteProfile(userId),
+            User.findById(userId).select("likedSongs preferences").lean(),
+          ]);
+          userContext = {
+            favoriteArtists: new Set(
+              (tasteProfile?.artists || []).map((a: any) => a.artistName.toLowerCase()),
+            ),
+            preferredLanguages: new Set([
+              ...(tasteProfile?.languages || []).map((l: any) => l.language.toLowerCase()),
+              ...(userDoc?.preferences?.languages || []).map((l: string) => l.toLowerCase()),
+            ]),
+            likedSongIds: new Set(
+              (userDoc?.likedSongs || []).map((s: any) => s.songId).filter(Boolean),
+            ),
+          };
+        } catch {}
+      }
+
+      const effectiveLang = lang || parsed.entities.language?.toLowerCase() || undefined;
+      const normalized = normalizeSongsToCanonical(rawSongs);
+      const deduped = dedupSongs(normalized as RankedSong[], effectiveLang) as Song[];
+      const ranked = rankSongs(
+        deduped as RankedSong[],
+        parsed.normalizedQuery || q,
+        effectiveLang,
+        effectiveArtist ?? undefined,
+        userContext,
+        {
+          intent: parsed.intent,
+          movie: parsed.entities.movie,
+          director: parsed.entities.director,
+          actor: parsed.entities.actor,
+          mood: parsed.entities.mood,
+          format: parsed.entities.format,
+          language: parsed.entities.language,
+          yearRange: parsed.entities.yearRange,
+        },
+      ) as Song[];
+      // Cache the full ranked pool (up to 100) so any future request can get its own limit
+      const allSongs = ranked.slice(0, 100);
+      const songs = allSongs.slice(0, limit);
+
+      const relatedSearches = generateRelatedSearches(
+        parsed.normalizedQuery || q,
+        artists,
+        songs,
+      );
+
+      const result = {
+        query: q,
+        songs: allSongs, // cache full pool
+        artists,
+        albums,
+        topResult: allSongs[0] ?? null,
+        total: allSongs.length,
+        parsedIntent: {
+          intent: parsed.intent,
+          entities: parsed.entities,
+          displayContext: parsed.displayContext,
+        },
+        relatedSearches,
+      };
+
+      // Only cache non-empty results so transient upstream blips never poison Redis
+      if (allSongs.length > 0 || artists.length > 0 || albums.length > 0) {
+        const wordCount = q.trim().split(/\s+/).length;
+        const ttl = wordCount <= 2 ? 3600 : wordCount >= 5 ? 180 : 600;
+        await redisSet(cacheKey, JSON.stringify(result), ttl).catch(() => {});
+      }
+      return result;
     });
     const songs = (result.songs || []).slice(0, limit);
     if (!userId) res.setHeader("Cache-Control", "public, max-age=180");
@@ -432,20 +522,25 @@ router.get("/suggestions", async (req: any, res: Response): Promise<void> => {
       return;
     }
 
-    const cacheKey = `suggest:v2:${q.toLowerCase()}`;
+    const cacheKey = `suggest:v3:${q.toLowerCase()}`;
     const payload = await cache.getOrSet(
       cacheKey,
       30,
       async () => {
-        const [songsRes, artistsRes] = await Promise.allSettled([
-          searchSongs(q, 5),
-          searchArtists(q, 3),
+        const pinnedIds = getKnownSongIds(q).slice(0, 3);
+        const [pinnedRes, catalogRes, songsRes, artistsRes] = await Promise.allSettled([
+          pinnedIds.length > 0 ? fetchSongsByIds(pinnedIds) : Promise.resolve([]),
+          searchCatalogSongs([q], 8),
+          searchSongs(q, 8),
+          searchArtists(q, 5),
         ]);
 
         const suggestions: any[] = [];
 
         if (artistsRes.status === "fulfilled") {
-          for (const a of (artistsRes.value as any[]).slice(0, 3)) {
+          for (const a of (artistsRes.value as any[]).filter(
+            (art) => !isSpamOrLabelArtist(art?.name || art?.title || ""),
+          ).slice(0, 3)) {
             suggestions.push({
               type: "artist",
               text: a.name || a.title || "",
@@ -460,21 +555,35 @@ router.get("/suggestions", async (req: any, res: Response): Promise<void> => {
           }
         }
 
-        if (songsRes.status === "fulfilled") {
-          const normalized = normalizeSongsToCanonical(songsRes.value as any[]);
-          for (const s of normalized.slice(0, 4)) {
-            suggestions.push({
-              type: "song",
-              text: s.name || "",
-              subtext: s.primaryArtists || "",
-              id: s.id || "",
-              image: Array.isArray(s.image)
-                ? s.image.find((i: any) => i.quality === "500x500")?.url ||
-                  s.image[0]?.url
-                : s.image || "",
-              query: s.name || "",
-            });
+        const candidateSongs: any[] = [];
+        const seenSongIds = new Set<string>();
+        const pushSongs = (list: any[]) => {
+          for (const s of list) {
+            if (s?.id && !seenSongIds.has(s.id)) {
+              seenSongIds.add(s.id);
+              candidateSongs.push(s);
+            }
           }
+        };
+        if (pinnedRes.status === "fulfilled") pushSongs(pinnedRes.value);
+        if (catalogRes.status === "fulfilled") pushSongs(catalogRes.value);
+        if (songsRes.status === "fulfilled") pushSongs(songsRes.value as any[]);
+
+        const normalized = normalizeSongsToCanonical(candidateSongs);
+        const cleanRanked = rankSongs(
+          dedupSongs(normalized as RankedSong[]),
+          q,
+        ) as Song[];
+
+        for (const s of cleanRanked.slice(0, 4)) {
+          suggestions.push({
+            type: "song",
+            text: s.name || "",
+            subtext: s.primaryArtists || "",
+            id: s.id || "",
+            image: s.image || "",
+            query: s.name || "",
+          });
         }
 
         return { suggestions: suggestions.slice(0, 7) };

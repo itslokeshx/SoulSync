@@ -4,6 +4,7 @@ import {
   popularityScore,
   coverPenalty,
   originalIndicatorBonus,
+  BLACKLISTED_LABELS,
   MAJOR_INTERNATIONAL_ARTISTS,
   MAJOR_INDIAN_ARTISTS,
 } from "./scoringUtils.js";
@@ -20,10 +21,22 @@ export interface RankedSong {
   duration: number;
   language: string;
   year: string;
+  label?: string;
   streamUrl: string | null;
   downloadUrl: any[] | null;
   playCount: number;
   _score?: number; // internal only, stripped before response
+}
+
+export interface SearchIntentContext {
+  intent?: string;
+  movie?: string | null;
+  director?: string | null;
+  actor?: string | null;
+  mood?: string | null;
+  format?: string | null;
+  language?: string | null;
+  yearRange?: [number, number] | null;
 }
 
 export interface UserPersonalizationContext {
@@ -39,6 +52,7 @@ export function rankSearchResults(
   preferredLang?: string,
   knownArtist?: string | null,
   userContext?: UserPersonalizationContext,
+  intentContext?: SearchIntentContext,
 ): RankedSong[] {
   if (!songs || songs.length === 0) return [];
 
@@ -47,7 +61,7 @@ export function rankSearchResults(
   // Score every song
   const scored = songs.map((song) => ({
     ...song,
-    _score: computeScore(song, q, preferredLang, knownArtist, userContext),
+    _score: computeScore(song, q, preferredLang, knownArtist, userContext, intentContext),
   }));
 
   // Sort descending by score
@@ -62,17 +76,47 @@ export function rankSearchResults(
 // Every factor is documented with WHY it exists
 // ════════════════════════════════════════════════════════════════
 
+const TRUSTED_RECORD_LABELS = [
+  "t-series",
+  "sony music",
+  "universal",
+  "warner",
+  "atlantic",
+  "republic",
+  "interscope",
+  "columbia",
+  "rca",
+  "epic",
+  "zee music",
+  "saregama",
+  "tips",
+  "think music",
+  "aditya music",
+  "yrf",
+  "yash raj",
+  "dharma",
+  "def jam",
+  "polydor",
+  "island",
+  "capitol",
+  "virgin",
+  "eros",
+];
+
 function computeScore(
   song: RankedSong,
   query: string,
   preferredLang?: string,
   knownArtist?: string | null,
   userContext?: UserPersonalizationContext,
+  intentContext?: SearchIntentContext,
 ): number {
   let score = 0;
 
   const title = clean(song.name);
   const artist = clean(song.primaryArtists);
+  const album = clean(song.album);
+  const label = clean(song.label || "");
   const lang = clean(song.language);
   const q = query;
 
@@ -90,11 +134,34 @@ function computeScore(
     .replace(/\s*\(slowed\s*\+\s*reverb\)/i, "")
     .trim();
 
-  // ── 1. POPULARITY SCORE (0–80 pts) ───────────────────────────
+  // ── 1. POPULARITY SCORE (−35 to +80 pts) ─────────────────────
   score += popularityScore(song.playCount);
 
-  // ── 2. COVER / FAKE / RECREATED PENALTY (−20 to −100 pts) ────
+  // ── 2. COVER / FAKE / RECREATED / SPAM PENALTIES ─────────────
   score += coverPenalty(title, query.toLowerCase());
+
+  if (
+    BLACKLISTED_LABELS.some((bl) => label.includes(bl) || artist.includes(bl))
+  ) {
+    score -= 160;
+  } else if (label && TRUSTED_RECORD_LABELS.some((tl) => label.includes(tl))) {
+    score += 18;
+  }
+
+  // Penalize instrumental uploads unless user asked for instrumental / BGM / theme / karaoke
+  const qLower = q.toLowerCase();
+  const isInstrumentalIntent =
+    intentContext?.format === "bgm" ||
+    /\b(instrumental|bgm|piano|theme|ost|karaoke|score|background)\b/i.test(qLower);
+  if (lang === "instrumental" && !isInstrumentalIntent) {
+    score -= 85;
+  }
+
+  // Extra damping on unverified 0–50 play tracks unless by a recognized artist
+  const knownArtPts = knownArtistBonus(artist, q);
+  if ((song.playCount || 0) < 50 && knownArtPts === 0) {
+    score -= 25;
+  }
 
   // ── 3. TITLE MATCH SCORE (0–60 pts) ──────────────────────────
   score += titleMatchScore(title, qTitle);
@@ -103,13 +170,13 @@ function computeScore(
   score += artistMatchScore(artist, q);
 
   // ── 5. KNOWN ARTIST AUTHORITY (0–30 pts) ─────────────────────
-  score += knownArtistBonus(artist, q);
+  score += knownArtPts;
 
-  // ── 6. ORIGINAL INDICATOR BONUS (+10 to +20 pts) ─────────────
+  // ── 6. ORIGINAL INDICATOR BONUS (+5 to +20 pts) ──────────────
   score += originalIndicatorBonus(title);
 
   // ── 7. LANGUAGE PREFERENCE (0–15 pts) ────────────────────────
-  score += languageScore(lang, preferredLang);
+  score += languageScore(lang, preferredLang || intentContext?.language?.toLowerCase());
 
   // ── 8. STREAM URL PRESENCE (0 or −40 pts) ────────────────────
   if (!song.streamUrl) score -= 40;
@@ -128,8 +195,31 @@ function computeScore(
     else score -= 150;
   }
 
+  // ── 9.5. NATURAL-LANGUAGE INTENT ALIGNMENT ───────────────────
+  if (intentContext) {
+    if (intentContext.movie) {
+      const mLow = intentContext.movie.toLowerCase();
+      if (album.includes(mLow)) score += 60;
+      else if (title.includes(mLow)) score += 25;
+    }
+    if (intentContext.director) {
+      const dLow = intentContext.director.toLowerCase();
+      if (album.includes(dLow) || title.includes(dLow)) score += 35;
+    }
+    if (intentContext.format === "bgm") {
+      if (/\b(bgm|theme|instrumental|score|background|ost)\b/i.test(title)) {
+        score += 45;
+      }
+    }
+    if (intentContext.yearRange && song.year) {
+      const yr = parseInt(song.year, 10);
+      if (yr >= intentContext.yearRange[0] && yr <= intentContext.yearRange[1]) {
+        score += 30;
+      }
+    }
+  }
+
   // ── 10. RECENCY BOOST & INTENT ALIGNMENT (+35 / −50 pts) ─────
-  const qLower = q.toLowerCase();
   const isRecentRequested = /\b(new|latest|recent|viral|top|2026|2025|2024)\b/i.test(qLower);
   if (isRecentRequested && song.year) {
     const yr = parseInt(song.year, 10);
@@ -270,42 +360,119 @@ function clean(str: string): string {
 }
 
 // ════════════════════════════════════════════════════════════════
-// DEDUPLICATION
-// Removes duplicate songs (same title + same artist, slightly different
-// names like "Shape of You" and "Shape of You (Official Audio)").
-// When dupes are found, always keep the higher play-count version.
+// CANONICAL DEDUPLICATION
+// Removes duplicate tracks across soundtrack/single re-uploads where
+// JioSaavn swaps artist ordering, appends `(From "Movie")`, or appends
+// `- Hindi` / `- Telugu` language tags. Preserves distinct mixes/versions.
 // ════════════════════════════════════════════════════════════════
-export function deduplicateResults(songs: RankedSong[]): RankedSong[] {
-  const seen = new Map<string, RankedSong>();
+function normalizeDedupTitle(name: string): string {
+  return (name || "")
+    .toLowerCase()
+    .replace(/\(\s*from\s+[^)]+\)/gi, "")
+    .replace(/\[\s*from\s+[^\]]+\]/gi, "")
+    .replace(/\bfrom\s+"[^"]+"/gi, "")
+    .replace(/\(\s*official[^)]*\)/gi, "")
+    .replace(/\[\s*official[^\]]*\]/gi, "")
+    .replace(/\bofficial\s*(?:music\s*|lyric\s*|audio\s*)?video\b/gi, "")
+    .replace(/\bofficial\s*audio\b/gi, "")
+    .replace(/\bfull\s*song\b/gi, "")
+    .replace(/\s*[-–—]\s*(?:hindi|tamil|telugu|malayalam|kannada|punjabi|english|bengali|marathi)\s*$/i, "")
+    .replace(/\(.*?\)/g, (m) =>
+      /(lofi|lo-fi|slowed|reverb|remix|unplugged|acoustic|live|reprise|instrumental|sped up)/i.test(m)
+        ? ` ${m.replace(/[^a-z0-9]/g, "")} `
+        : "",
+    )
+    .replace(/\[.*?\]/g, "")
+    .replace(/[^a-z0-9]/g, "")
+    .trim();
+}
+
+function getNormalizedArtistTokens(artists: string): string[] {
+  return Array.from(
+    new Set(
+      (artists || "")
+        .toLowerCase()
+        .split(/[,/&]+|\b(?:feat|ft|featuring)\b/i)
+        .map((a) => a.trim())
+        .filter((a) => a.length > 1 && a !== "various artists"),
+    ),
+  ).sort();
+}
+
+function shouldKeepReplacement(
+  existing: RankedSong,
+  candidate: RankedSong,
+  preferredLang?: string,
+): boolean {
+  const pref = (preferredLang || "").toLowerCase().trim();
+  if (pref) {
+    const exMatch = (existing.language || "").toLowerCase() === pref;
+    const candMatch = (candidate.language || "").toLowerCase() === pref;
+    if (candMatch && !exMatch && candidate.playCount >= existing.playCount * 0.4) {
+      return true;
+    }
+    if (exMatch && !candMatch && existing.playCount >= candidate.playCount * 0.4) {
+      return false;
+    }
+  }
+  if (candidate.playCount !== existing.playCount) {
+    return candidate.playCount > existing.playCount;
+  }
+  return Boolean(candidate.streamUrl) && !existing.streamUrl;
+}
+
+export function deduplicateResults(
+  songs: RankedSong[],
+  preferredLang?: string,
+): RankedSong[] {
+  const groupsByTitle = new Map<string, { song: RankedSong; artistTokens: string[] }[]>();
+  const deduped: RankedSong[] = [];
 
   for (const song of songs) {
-    // Normalise title: strip parenthetical suffixes and "official" tails
-    const titleKey = song.name
-      .toLowerCase()
-      .replace(/\(.*?\)/g, "")
-      .replace(/\[.*?\]/g, "")
-      .replace(/official.*$/i, "")
-      .trim();
+    const titleKey = normalizeDedupTitle(song.name);
+    const artistTokens = getNormalizedArtistTokens(song.primaryArtists);
 
-    const artistKey = (song.primaryArtists || "")
-      .split(",")[0]
-      .toLowerCase()
-      .trim();
+    if (!titleKey) {
+      deduped.push(song);
+      continue;
+    }
 
-    const key = `${titleKey}::${artistKey}`;
+    const bucket = groupsByTitle.get(titleKey);
+    if (!bucket) {
+      groupsByTitle.set(titleKey, [{ song, artistTokens }]);
+      continue;
+    }
 
-    if (!seen.has(key)) {
-      seen.set(key, song);
-    } else {
-      // Keep the version with higher play count
-      const existing = seen.get(key)!;
-      if (song.playCount > existing.playCount) {
-        seen.set(key, song);
+    // Match if sorted artist sets are identical OR share a primary artist with compatible duration
+    const matchIdx = bucket.findIndex((entry) => {
+      if (
+        entry.artistTokens.length > 0 &&
+        artistTokens.length > 0 &&
+        entry.artistTokens.join("|") === artistTokens.join("|")
+      ) {
+        return true;
       }
+      const sharesArtist = artistTokens.some((t) => entry.artistTokens.includes(t));
+      if (!sharesArtist) return false;
+      const d1 = Number(entry.song.duration) || 0;
+      const d2 = Number(song.duration) || 0;
+      return d1 === 0 || d2 === 0 || Math.abs(d1 - d2) <= 8;
+    });
+
+    if (matchIdx === -1) {
+      bucket.push({ song, artistTokens });
+    } else if (shouldKeepReplacement(bucket[matchIdx].song, song, preferredLang)) {
+      bucket[matchIdx] = { song, artistTokens };
     }
   }
 
-  return Array.from(seen.values());
+  for (const bucket of groupsByTitle.values()) {
+    for (const entry of bucket) {
+      deduped.push(entry.song);
+    }
+  }
+
+  return deduped;
 }
 
 // ════════════════════════════════════════════════════════════════
@@ -318,11 +485,18 @@ export const KNOWN_SONGS: Record<string, string> = {
   // English
   "shape of you": "Ed Sheeran",
   "blinding lights": "The Weeknd",
-  stay: "Justin Bieber",
+  starboy: "The Weeknd",
+  "save your tears": "The Weeknd",
+  "die for you": "The Weeknd",
+  stay: "The Kid Laroi Justin Bieber",
   "bad guy": "Billie Eilish",
+  "birds of a feather": "Billie Eilish",
+  lovely: "Billie Eilish",
   "drivers license": "Olivia Rodrigo",
   levitating: "Dua Lipa",
   "anti-hero": "Taylor Swift",
+  "cruel summer": "Taylor Swift",
+  "love story": "Taylor Swift",
   "as it was": "Harry Styles",
   flowers: "Miley Cyrus",
   "easy on me": "Adele",
@@ -333,6 +507,14 @@ export const KNOWN_SONGS: Record<string, string> = {
   "thinking out loud": "Ed Sheeran",
   photograph: "Ed Sheeran",
   "castle on the hill": "Ed Sheeran",
+  espresso: "Sabrina Carpenter",
+  "die with a smile": "Lady Gaga Bruno Mars",
+  "heat waves": "Glass Animals",
+  "until i found you": "Stephen Sanchez",
+  "night changes": "One Direction",
+  "gods plan": "Drake",
+  "god's plan": "Drake",
+  "one dance": "Drake",
   despacito: "Luis Fonsi",
   believer: "Imagine Dragons",
   faded: "Alan Walker",
@@ -377,55 +559,114 @@ export function getKnownArtist(query: string): string | null {
 }
 
 // ════════════════════════════════════════════════════════════════
-// KNOWN SONG IDs — real JioSaavn IDs for songs the wrapper search
-// never returns (e.g. Ed Sheeran originals buried by covers).
-// Fetched directly by ID on every matching search, bypassing search index.
-// To add more: search on local dev, copy the id from direct jiosaavn.com results.
+// KNOWN SONG IDs — verified JioSaavn IDs for global/OST tracks
+// bypassed by US geo-filtered search indexes. Fetched directly via
+// song.getDetails (works cleanly across regions) & cached into SongCatalog.
 // ════════════════════════════════════════════════════════════════
 export const KNOWN_SONG_IDS: Record<string, string[]> = {
   "shape of you": ["icJam_5l", "wwSCc15h"],
+  "blinding lights": ["pizXlfUB", "fW-Mxsnu"],
+  starboy: ["Paem2Kf1", "TcDP-KUl"],
+  "save your tears": ["XaFAVKX2", "tvxo4Jm0"],
+  "die for you": ["9q41tYDn", "TnHcBrKF"],
+  perfect: ["6o8JoQ8b", "6Ieb-v4w"],
+  "thinking out loud": ["nEWeuLEj", "szuGlu5K"],
+  photograph: ["fiKH_VC6", "CBGvoIP8"],
+  "cruel summer": ["4SQmljgZ", "muzHncaf"],
+  "anti-hero": ["vfmUBh3t", "vc6iNp0N"],
+  "love story": ["nHDf12VC", "cI09igfS"],
+  "as it was": ["FKxcUXFT", "It96yG1r"],
+  "watermelon sugar": ["N34NxTO9"],
+  espresso: ["BhKP6P-H"],
+  "birds of a feather": ["JR8ew5Yw"],
+  lovely: ["vXGLrsk-"],
+  "bad guy": ["LxoF7_Q8", "v0OogPk7"],
+  "die with a smile": ["VaNhRJHr"],
+  stay: ["kd8JSDbB", "0Ke627qR"],
+  peaches: ["o1qyko3N"],
+  levitating: ["_w-V_N2t"],
+  flowers: ["qM1qDx-m"],
+  believer: ["BeXBcbVK"],
+  faded: ["1xqHQw3J"],
+  closer: ["QUNHFVVV", "Pf5IqYMQ"],
+  despacito: ["JK8KEyhS"],
+  "heat waves": ["b3M8628c"],
+  "gods plan": ["8uiZgDz5"],
+  "god's plan": ["8uiZgDz5"],
+  "one dance": ["xKlnh38y"],
+  "night changes": ["_J5iTI6U"],
+  "drivers license": ["xkoVQ_D_"],
+  "until i found you": ["gJgT-Dhm"],
+  interstellar: ["zE7xkeuM"],
+  oppenheimer: ["tKdsP4At"],
+  "the weeknd": ["pizXlfUB", "Paem2Kf1", "XaFAVKX2", "9q41tYDn"],
+  weeknd: ["pizXlfUB", "Paem2Kf1", "XaFAVKX2", "9q41tYDn"],
+  "ed sheeran": ["icJam_5l", "6o8JoQ8b", "fiKH_VC6", "nEWeuLEj"],
+  "taylor swift": ["4SQmljgZ", "nHDf12VC", "vfmUBh3t", "cI09igfS"],
+  "billie eilish": ["JR8ew5Yw", "LxoF7_Q8", "vXGLrsk-"],
+  "harry styles": ["FKxcUXFT", "N34NxTO9"],
+  "sabrina carpenter": ["BhKP6P-H"],
+  "justin bieber": ["kd8JSDbB", "o1qyko3N"],
+  "dua lipa": ["_w-V_N2t"],
+  drake: ["8uiZgDz5", "xKlnh38y"],
+  "bruno mars": ["VaNhRJHr"],
+  "christopher nolan": ["zE7xkeuM", "tKdsP4At"],
+  nolan: ["zE7xkeuM", "tKdsP4At"],
 };
 
 export function getKnownSongIds(query: string): string[] {
-  return KNOWN_SONG_IDS[query.trim().toLowerCase()] ?? [];
+  const cleanQ = query.trim().toLowerCase();
+  if (!cleanQ) return [];
+  if (KNOWN_SONG_IDS[cleanQ]) return KNOWN_SONG_IDS[cleanQ];
+
+  const ids = new Set<string>();
+  for (const [key, list] of Object.entries(KNOWN_SONG_IDS)) {
+    const escaped = key.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    if (new RegExp(`\\b${escaped}\\b`, "i").test(cleanQ)) {
+      for (const id of list) ids.add(id);
+    }
+    if (ids.size >= 6) break;
+  }
+  return Array.from(ids).slice(0, 6);
 }
 
 // ════════════════════════════════════════════════════════════════
 // MULTI-QUERY BUILDER
-// We fetch from multiple JioSaavn query strings and merge results.
-// More raw material → better recall → better ranking output.
 // ════════════════════════════════════════════════════════════════
-// PHONETIC_CORRECTIONS imported from artistDictionary.ts
-
 export function correctTypos(query: string): string {
-  const lower = query.trim().toLowerCase();
+  const enhanced = correctTypoEnhanced(query);
+  const lower = enhanced.trim().toLowerCase();
+  if (!lower) return query;
+
   // Exact correction
   if (PHONETIC_CORRECTIONS[lower]) return PHONETIC_CORRECTIONS[lower];
-  // Partial: check if any key appears as a word in the query
+
+  // Word-boundary replacement only (prevents substring mangling like "arabian" -> "arabic kuthuian")
   for (const [wrong, correct] of Object.entries(PHONETIC_CORRECTIONS)) {
-    if (lower.includes(wrong)) {
-      return lower.replace(wrong, correct).trim();
+    const escaped = wrong.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const rx = new RegExp(`\\b${escaped}\\b`, "i");
+    if (rx.test(lower)) {
+      return lower.replace(rx, correct).trim();
     }
   }
-  return query;
+  return enhanced;
 }
 
 export function buildSearchQueries(query: string): {
   queries: string[];
   knownArtist: string | null;
 } {
-  const corrected = correctTypos(query.trim());
+  const trimmed = query.trim();
+  const corrected = correctTypos(trimmed);
   const q = corrected;
   const qLower = q.toLowerCase();
   // Start with corrected query; if different from original, add original too
   const queries: string[] = [q];
-  if (corrected.toLowerCase() !== query.trim().toLowerCase()) {
-    queries.push(query.trim());
+  if (qLower !== trimmed.toLowerCase()) {
+    queries.push(trimmed);
   }
 
   // ── KNOWN SONG: inject artist name ───────────────────────────
-  // The wrapper buries originals without the artist name in the query.
-  // "shape of you" → also search "shape of you Ed Sheeran"
   const knownArtist = getKnownArtist(qLower);
   if (
     knownArtist &&
@@ -434,34 +675,43 @@ export function buildSearchQueries(query: string): {
     queries.push(`${q} ${knownArtist}`);
   }
 
-  // ── Short queries: artist/song discovery ─────────────────────
-  const wordCount = q.split(/\s+/).length;
-  if (wordCount <= 2 && !knownArtist) {
+  // Only append "<q> songs" for single-word queries (artists/movies) — avoid compilation spam on 2+ word song titles
+  const wordCount = q.split(/\s+/).filter(Boolean).length;
+  if (
+    wordCount === 1 &&
+    !knownArtist &&
+    !/^(songs?|hits?|music|playlist)$/i.test(q)
+  ) {
     queries.push(`${q} songs`);
-    queries.push(`${q} hits`);
   }
 
   return { queries, knownArtist };
 }
 
 // ════════════════════════════════════════════════════════════════
-// NEW EXPORTS — used by the rewritten search route
-// Uses the same canonical Song type from jiosaavn.ts
+// NEW EXPORTS — used by the search route
 // ════════════════════════════════════════════════════════════════
-
-// Generic rank that works with any object that has the RankedSong fields.
-// Unified entry-point for the search route.
 export function rankSongs<T extends RankedSong>(
   songs: T[],
   query: string,
   preferLang?: string,
   knownArtist?: string,
   userContext?: UserPersonalizationContext,
+  intentContext?: SearchIntentContext,
 ): T[] {
-  return rankSearchResults(songs, query, preferLang, knownArtist, userContext) as T[];
+  return rankSearchResults(
+    songs,
+    query,
+    preferLang,
+    knownArtist,
+    userContext,
+    intentContext,
+  ) as T[];
 }
 
-// Deduplicate wrapper (alias with cleaner name)
-export function dedupSongs<T extends RankedSong>(songs: T[]): T[] {
-  return deduplicateResults(songs) as T[];
+export function dedupSongs<T extends RankedSong>(
+  songs: T[],
+  preferredLang?: string,
+): T[] {
+  return deduplicateResults(songs, preferredLang) as T[];
 }

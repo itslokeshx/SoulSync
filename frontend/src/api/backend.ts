@@ -483,6 +483,15 @@ export async function getRelatedSongs(
   return data;
 }
 
+export async function recordSearchClick(
+  searchQuery: string,
+  songId: string,
+  position = 0,
+): Promise<void> {
+  if (!searchQuery || !songId) return;
+  await api.post("/api/search/click", { searchQuery, songId, position }).catch(() => {});
+}
+
 // ── Dashboard ───────────────────────────────────────────────────────────────
 export async function getDashboard(): Promise<any> {
   const { data } = await api.get("/api/dashboard", { timeout: 15000 });
