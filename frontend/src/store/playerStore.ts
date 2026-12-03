@@ -21,6 +21,11 @@ interface PlayerState {
 
 interface PlayerActions {
   playSong: (song: Song) => void;
+  updateCurrentSongMedia: (
+    songId: string,
+    downloadUrl: Song["downloadUrl"],
+    streamUrl?: string | null,
+  ) => void;
   pause: () => void;
   resume: () => void;
   togglePlay: () => void;
@@ -66,6 +71,18 @@ export const usePlayerStore = create<PlayerState & PlayerActions>(
       if (audio) {
         audio.play().catch(() => {});
       }
+    },
+    updateCurrentSongMedia: (songId, downloadUrl, streamUrl) => {
+      set((state) => {
+        if (!state.currentSong || state.currentSong.id !== songId) return state;
+        return {
+          currentSong: {
+            ...state.currentSong,
+            downloadUrl: downloadUrl ?? state.currentSong.downloadUrl,
+            streamUrl: streamUrl ?? state.currentSong.streamUrl,
+          },
+        };
+      });
     },
     pause: () => {
       const audio = document.querySelector("audio");

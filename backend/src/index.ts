@@ -25,6 +25,7 @@ import dailyMixRoutes from "./routes/dailyMix.js";
 import losslessRoutes from "./routes/lossless.js";
 import { rateLimiter } from "./middleware/rateLimiter.js";
 import { enhancedSearch } from "./services/searchEnhancer.js";
+import { getProviderHealth } from "./services/jiosaavn.js";
 
 // Logger
 export const logger = winston.createLogger({
@@ -44,6 +45,7 @@ export const logger = winston.createLogger({
 });
 
 const app = express();
+app.set("trust proxy", 1); // Respect X-Forwarded-For behind Render/Vercel reverse proxies
 const httpServer = createServer(app);
 
 const FRONTEND_URL = (
@@ -117,7 +119,11 @@ app.use("/api/lossless", losslessRoutes);
 
 // Health check
 app.get("/health", (_req, res) => {
-  res.json({ status: "ok", timestamp: new Date().toISOString() });
+  res.json({
+    status: "ok",
+    timestamp: new Date().toISOString(),
+    musicProvider: getProviderHealth(),
+  });
 });
 
 // ── Keep-alive self-ping to prevent Render free-tier sleep ───────────────

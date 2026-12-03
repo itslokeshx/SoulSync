@@ -724,7 +724,9 @@ export function scoreSong(song: JioSaavnSong, parsed: ParsedQuery): ScoredSong {
   let score = 0;
   const reasons: string[] = [];
   const titleLower = (song.name || "").toLowerCase();
-  const albumLower = (song.album?.name || "").toLowerCase();
+  const albumLower = (
+    typeof song.album === "string" ? song.album : song.album?.name || ""
+  ).toLowerCase();
   const queryLower = parsed.normalizedQuery;
   const queryWords = queryLower.split(/\s+/).filter((w) => w.length > 1);
 
@@ -1030,7 +1032,9 @@ export async function enhancedSearch(
     displayContext: parsed.displayContext,
   };
 
-  l1Set(ck, result);
-  await redisSet(ck, JSON.stringify(result), 3600);
+  if (filtered.length > 0 || albums.length > 0 || artists.length > 0) {
+    l1Set(ck, result);
+    await redisSet(ck, JSON.stringify(result), 3600).catch(() => {});
+  }
   return result;
 }

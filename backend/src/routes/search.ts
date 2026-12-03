@@ -317,10 +317,12 @@ router.get("/", softAuth, async (req: SoftAuthRequest, res: Response): Promise<v
       relatedSearches,
     };
 
-    // Smart TTL: short queries cached longer (popular), long tail shorter
-    const wordCount = q.trim().split(/\s+/).length;
-    const ttl = wordCount <= 2 ? 3600 : wordCount >= 5 ? 180 : 600;
-    await redisSet(cacheKey, JSON.stringify(result), ttl).catch(() => {});
+    // Only cache non-empty results so transient upstream blips never poison Redis
+    if (allSongs.length > 0 || artists.length > 0 || albums.length > 0) {
+      const wordCount = q.trim().split(/\s+/).length;
+      const ttl = wordCount <= 2 ? 3600 : wordCount >= 5 ? 180 : 600;
+      await redisSet(cacheKey, JSON.stringify(result), ttl).catch(() => {});
+    }
     res.json({ ...result, songs, total: songs.length });
   } finally {
     markUserQueryEnd();
@@ -476,15 +478,24 @@ router.get("/suggestions", async (req: any, res: Response): Promise<void> => {
 });
 
 router.get("/stream-url", async (req: any, res: Response) => {
-  const { id } = req.query;
+  const id = String(req.query.id || "").trim();
   if (!id) return res.status(400).json({ error: "ID required" });
   try {
-    const song = await fetchSongById(id as string);
+    const song = await fetchSongById(id);
     if (!song) return res.status(404).json({ error: "Song not found" });
+    const downloadUrl =
+      Array.isArray(song.downloadUrl) && song.downloadUrl.length > 0
+        ? song.downloadUrl
+        : song.streamUrl
+          ? [{ quality: "320kbps", url: song.streamUrl }]
+          : [];
+    if (!song.streamUrl && downloadUrl.length === 0) {
+      return res.status(404).json({ error: "Stream URL unavailable" });
+    }
     res.json({
-      streamUrl: song.streamUrl,
-      downloadUrl: song.downloadUrl,
-      song,
+      streamUrl: song.streamUrl || downloadUrl[downloadUrl.length - 1]?.url || null,
+      downloadUrl,
+      song: { ...song, downloadUrl },
     });
   } catch {
     res.status(500).json({ error: "Failed to resolve stream URL" });

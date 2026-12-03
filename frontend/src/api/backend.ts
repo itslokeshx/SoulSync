@@ -4,11 +4,13 @@ import { User, UserStats } from "../types/user";
 import { isNative } from "../utils/platform";
 import { bestImg, getArtists } from "../lib/helpers";
 
+export const BACKEND_URL = (
+  import.meta.env.VITE_BACKEND_URL ||
+  "https://soulsync-backend-a5fs.onrender.com"
+).replace(/\/$/, "");
+
 export const api = axios.create({
-  baseURL: (
-    import.meta.env.VITE_BACKEND_URL ||
-    "https://soulsync-backend-a5fs.onrender.com"
-  ).replace(/\/$/, ""),
+  baseURL: BACKEND_URL,
 
   withCredentials: true,
   timeout: 30000,
@@ -724,6 +726,18 @@ export async function getDailyMix(date?: string): Promise<{ success: boolean; da
 
 export async function getLosslessStream(title: string, artist: string): Promise<{ success: boolean; streamUrl: string | null; quality: string | null }> {
   const { data } = await api.get("/api/lossless/stream", { params: { title, artist } });
+  return data;
+}
+
+export async function resolveStreamUrl(songId: string): Promise<{
+  streamUrl: string | null;
+  downloadUrl?: { quality: string; url: string }[];
+  song?: any;
+}> {
+  const { data } = await api.get("/api/search/stream-url", {
+    params: { id: songId },
+    timeout: 12000,
+  });
   return data;
 }
 

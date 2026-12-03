@@ -41,6 +41,12 @@ export function rateLimiter(maxRequests = 60, windowMs = 60000) {
       return;
     }
 
+    // Bound in-memory store size under bursty traffic
+    if (store.size > 10000) {
+      const oldestKey = store.keys().next().value;
+      if (oldestKey) store.delete(oldestKey);
+    }
+
     entry.count++;
     next();
   };

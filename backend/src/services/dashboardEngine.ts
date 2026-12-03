@@ -2,7 +2,7 @@ import mongoose from "mongoose";
 import { ListeningHistory } from "../models/ListeningHistory.js";
 import { Playlist } from "../models/Playlist.js";
 import { User } from "../models/User.js";
-import { fetchSongById, Song } from "./jiosaavn.js";
+import { fetchSongById, hydrateSongsWithCatalog, Song } from "./jiosaavn.js";
 import { redisGet, redisSet, redisDel } from "./redis.js";
 import {
   getTasteProfile,
@@ -346,6 +346,12 @@ export async function buildDashboard(
       url: "",
     }));
   }
+
+  // Batch-hydrate missing stream/download URLs for recentlyPlayed & old likedSongs from SongCatalog
+  await Promise.all([
+    hydrateSongsWithCatalog(recentlyPlayed),
+    hydrateSongsWithCatalog(likedSongs),
+  ]);
 
   const response: DashboardResponse = {
     greeting,

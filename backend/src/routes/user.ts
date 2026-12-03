@@ -1,6 +1,7 @@
 import { Router, Response } from "express";
 import { User } from "../models/User.js";
 import { ListeningHistory } from "../models/ListeningHistory.js";
+import { hydrateSongsWithCatalog } from "../services/jiosaavn.js";
 import { authMiddleware, AuthRequest } from "../middleware/auth.js";
 import { softAuth, SoftAuthRequest } from "../middleware/softAuth.js";
 import { redisDel } from "../services/redis.js";
@@ -421,8 +422,10 @@ router.get(
         res.json({ likedSongs: [] });
         return;
       }
-      const user = await User.findById(req.userId).select("likedSongs");
-      res.json({ likedSongs: user?.likedSongs || [] });
+      const user = await User.findById(req.userId).select("likedSongs").lean();
+      const liked = await hydrateSongsWithCatalog((user?.likedSongs || []) as any[]);
+
+      res.json({ likedSongs: liked });
     } catch (err) {
       console.error("[User] Get liked error:", err);
       res.status(500).json({ error: "Failed to fetch liked songs" });

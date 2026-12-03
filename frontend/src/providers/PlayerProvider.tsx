@@ -7,7 +7,12 @@ import React, {
 } from "react";
 import { usePlayerStore } from "../store/playerStore";
 import { useQueueStore } from "../store/queueStore";
-import { logHistory, getAutoplaySongs } from "../api/backend";
+import {
+  logHistory,
+  getAutoplaySongs,
+  getLosslessStream,
+  resolveStreamUrl,
+} from "../api/backend";
 import { bestImg, getArtists } from "../lib/helpers";
 import { normalizeSongs } from "../utils/normalizeSong";
 import {
@@ -59,6 +64,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({
     setDuration,
     togglePlay,
     playSong,
+    updateCurrentSongMedia,
     pause,
     resume,
     seekTo,
@@ -170,6 +176,9 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({
     [seekTo, duo],
   );
 
+  // Tracks which song ID already attempted an onError stream refresh so we never loop.
+  const retriedStreamIdRef = useRef<string | null>(null);
+
   // ── consolidated Audio & Source Control ─────────────────────────
   // Fixes the "image only changed" race condition by ensuring play()
   // is only called after src is set and ready.
@@ -177,6 +186,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({
     if (!audioRef.current || !currentSong) return;
 
     let isCancelled = false;
+    retriedStreamIdRef.current = null;
 
     const resolveAndHandle = async () => {
       let targetSrc = "";
@@ -198,22 +208,22 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({
         const audioSourceSetting = localStorage.getItem("ss_audio_source") || "default";
         if (audioSourceSetting === "lossless" && currentSong.name) {
           try {
-            const BACKEND = (import.meta.env.VITE_BACKEND_URL || "http://localhost:4000").replace(/\/$/, "");
             const title = currentSong.name || "";
             const artist = getArtists(currentSong);
-            const resp = await fetch(`${BACKEND}/api/lossless/stream?title=${encodeURIComponent(title)}&artist=${encodeURIComponent(artist)}`, { credentials: "include" });
-            if (resp.ok) {
-              const data = await resp.json();
-              if (data?.streamUrl) {
-                targetSrc = data.streamUrl;
-              }
+            const data = await getLosslessStream(title, artist);
+            if (data?.streamUrl) {
+              targetSrc = data.streamUrl;
             }
-          } catch (e) {}
+          } catch {}
         }
 
         if (!targetSrc) {
-          const url = getBestAudioUrl(currentSong.downloadUrl);
-          targetSrc = url || "";
+          targetSrc =
+            getBestAudioUrl(currentSong.downloadUrl) ||
+            (typeof currentSong.streamUrl === "string" &&
+            currentSong.streamUrl.startsWith("http")
+              ? currentSong.streamUrl
+              : "");
         }
 
         // Fallback: if no URL available (expired or missing), re-fetch from API
@@ -223,26 +233,18 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({
           !currentSong.id.startsWith("local_")
         ) {
           try {
-            const BACKEND = (
-              import.meta.env.VITE_BACKEND_URL || "http://localhost:4000"
-            ).replace(/\/$/, "");
-            const resp = await fetch(
-              `${BACKEND}/api/search/stream-url?id=${currentSong.id}`,
-              {
-                credentials: "include",
-              },
-            );
-            if (resp.ok) {
-              const data = await resp.json();
-              if (data.streamUrl) {
-                targetSrc = data.streamUrl.replace(/&amp;/g, "&");
-              }
-              // Update the store with fresh downloadUrl for future plays
-              if (data.downloadUrl?.length) {
-                // Do not return here, let it fall through to actually play targetSrc!
-                // The effect won't re-fire because currentSong.id hasn't changed.
-                playSong({ ...currentSong, downloadUrl: data.downloadUrl });
-              }
+            const data = await resolveStreamUrl(currentSong.id);
+            if (data?.streamUrl) {
+              targetSrc = data.streamUrl.replace(/&amp;/g, "&");
+            } else if (data?.downloadUrl?.length) {
+              targetSrc = getBestAudioUrl(data.downloadUrl) || "";
+            }
+            if (data?.downloadUrl?.length) {
+              updateCurrentSongMedia(
+                currentSong.id,
+                data.downloadUrl,
+                targetSrc || data.streamUrl || null,
+              );
             }
           } catch (e) {
             console.warn("[Player] Stream URL re-fetch failed:", e);
@@ -255,6 +257,12 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({
       // Safety net: decode any remaining HTML entities
       if (targetSrc && targetSrc.includes("&amp;")) {
         targetSrc = targetSrc.replace(/&amp;/g, "&");
+      }
+
+      if (!targetSrc) {
+        console.warn("[Player] No playable stream URL resolved for:", currentSong.id, currentSong.name);
+        pause();
+        return;
       }
 
       // Only update src if it's actually different (avoid unnecessary reloads)
@@ -577,10 +585,50 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({
     }
   };
 
-  const handleError = () => {
-    console.error("[AudioEngine] Playback error for:", currentSong?.name);
-    analytics.logError(`Playback error for ${currentSong?.name || "Unknown"}`, false, {
-      song_id: currentSong?.id,
+  const handleError = async () => {
+    const failedSong = currentSongRef.current;
+    console.error("[AudioEngine] Playback error for:", failedSong?.name);
+
+    // Self-heal stale/expired stored URLs once per song before giving up
+    if (
+      failedSong?.id &&
+      !failedSong._isOffline &&
+      !failedSong.id.startsWith("local_") &&
+      retriedStreamIdRef.current !== failedSong.id &&
+      audioRef.current
+    ) {
+      retriedStreamIdRef.current = failedSong.id;
+      try {
+        const data = await resolveStreamUrl(failedSong.id);
+        const freshSrc = (
+          data?.streamUrl ||
+          getBestAudioUrl(data?.downloadUrl) ||
+          ""
+        ).replace(/&amp;/g, "&");
+
+        if (
+          freshSrc &&
+          freshSrc !== audioRef.current.src &&
+          currentSongRef.current?.id === failedSong.id
+        ) {
+          if (data?.downloadUrl?.length) {
+            updateCurrentSongMedia(failedSong.id, data.downloadUrl, freshSrc);
+          }
+          srcJustChangedRef.current = true;
+          audioRef.current.crossOrigin = "anonymous";
+          audioRef.current.src = freshSrc;
+          if (usePlayerStore.getState().isPlaying) {
+            audioRef.current.play().catch(() => {});
+          }
+          return;
+        }
+      } catch (e) {
+        console.warn("[AudioEngine] Recovery stream lookup failed:", e);
+      }
+    }
+
+    analytics.logError(`Playback error for ${failedSong?.name || "Unknown"}`, false, {
+      song_id: failedSong?.id,
     });
     setIsPlaying(false);
     // Auto-skip on error after 2s delay

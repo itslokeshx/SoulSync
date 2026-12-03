@@ -120,7 +120,20 @@ export function AppLayout() {
           },
         );
         if (wasLiked) api.unlikeSong(song.id).catch(() => {});
-        else
+        else {
+          const dlList = (song.downloadUrl || song.download_url || [])
+            .map((u: any) => ({
+              quality: u.quality || "",
+              url: u.url || u.link || "",
+            }))
+            .filter((u: any) => u.url);
+          if (
+            dlList.length === 0 &&
+            typeof song.streamUrl === "string" &&
+            song.streamUrl.startsWith("http")
+          ) {
+            dlList.push({ quality: "320kbps", url: song.streamUrl });
+          }
           api
             .likeSong({
               songId: song.id,
@@ -128,12 +141,10 @@ export function AppLayout() {
               artist: getArtists(song),
               albumArt: bestImg(song.image) || "",
               duration: Number(song.duration) || 0,
-              downloadUrl: (song.downloadUrl || song.download_url || []).map((u: any) => ({
-                quality: u.quality || "",
-                url: u.url || u.link || "",
-              })),
+              downloadUrl: dlList,
             })
             .catch(() => {});
+        }
       }, "Sign in to save this song to your library");
     },
     [likedSongs, toggleLike, gate],

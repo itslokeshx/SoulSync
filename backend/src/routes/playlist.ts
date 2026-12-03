@@ -2,6 +2,7 @@ import { Router, Response } from "express";
 import { Playlist } from "../models/Playlist.js";
 import { authMiddleware, AuthRequest } from "../middleware/auth.js";
 import { softAuth, SoftAuthRequest } from "../middleware/softAuth.js";
+import { hydrateSongsWithCatalog } from "../services/jiosaavn.js";
 
 const router = Router();
 
@@ -53,11 +54,13 @@ router.post("/", authMiddleware, async (req: AuthRequest, res: Response): Promis
 // GET /api/playlists/:id — Single playlist with all songs
 router.get("/:id", softAuth, async (req: SoftAuthRequest, res: Response): Promise<void> => {
   try {
-    const playlist = await Playlist.findById(req.params.id);
+    const playlist = await Playlist.findById(req.params.id).lean();
     if (!playlist) {
       res.status(404).json({ error: "Playlist not found" });
       return;
     }
+
+    await hydrateSongsWithCatalog((playlist.songs || []) as any[]);
 
     // Allow anyone with the exact ID to view the playlist (Unlisted behavior)
     // We only restrict editing/deleting to the owner in the other endpoints.

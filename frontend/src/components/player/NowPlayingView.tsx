@@ -40,9 +40,6 @@ import { downloadSong } from "../../utils/downloadSong";
 import { EqBars } from "../ui/EqBars";
 import { ArtistLinks } from "../ui/ArtistLinks";
 
-const API =
-  import.meta.env.VITE_JIOSAAVN_API || "https://jiosaavn.rajputhemant.dev";
-
 interface NowPlayingViewProps {
   isOpen?: boolean;
   onOpen?: () => void;

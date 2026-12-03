@@ -10,6 +10,7 @@ import { impactFeedback, notificationFeedback } from "../capacitor/haptics";
 import toast from "react-hot-toast";
 import { analytics } from "../services/analytics";
 import { embedAudioMetadata } from "./audioMetadata";
+import { resolveStreamUrl } from "../api/backend";
 
 export async function downloadSong(
   song: Song,
@@ -33,17 +34,12 @@ export async function downloadSong(
   let url = getBestAudioUrl(song.downloadUrl || song.download_url);
   if (!url && song.id) {
     try {
-      const BACKEND = (
-        import.meta.env.VITE_BACKEND_URL ||
-        "https://soulsync-backend-a5fs.onrender.com"
-      ).replace(/\/$/, "");
-      const resp = await fetch(`${BACKEND}/api/search/stream-url?id=${song.id}`);
-      if (resp.ok) {
-        const data = await resp.json();
-        if (data.downloadUrl?.length) {
-          song.downloadUrl = data.downloadUrl;
-          url = getBestAudioUrl(song.downloadUrl);
-        }
+      const data = await resolveStreamUrl(song.id);
+      if (data?.downloadUrl?.length) {
+        song.downloadUrl = data.downloadUrl;
+        url = getBestAudioUrl(song.downloadUrl);
+      } else if (data?.streamUrl) {
+        url = data.streamUrl.replace(/&amp;/g, "&");
       }
     } catch (e) {
       console.warn("[Download] Failed to fetch missing URL", e);
