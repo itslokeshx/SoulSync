@@ -343,9 +343,20 @@ export interface ParsedQuery {
     format: string | null; // 'bgm'|'remix'|'lofi' etc
     songName: string | null;
     isRecent: boolean;
+    relatedMovies?: string[];
+    relatedArtists?: string[];
   };
   displayContext: string;
 }
+
+const MOOD_ANCHOR_QUERIES: Record<string, string[]> = {
+  sad: ["heartbreak sad songs", "arijit singh sad songs", "emotional sad songs", "channa mereya"],
+  romantic: ["best romantic love songs", "arijit singh romantic", "love melody songs"],
+  party: ["top party dance hits", "bollywood party songs", "club dance hits"],
+  chill: ["chill lofi hits", "acoustic chill songs", "late night vibes"],
+  workout: ["high energy workout songs", "gym motivation hits", "pump up songs"],
+  devotional: ["devotional bhakti songs", "peaceful devotional songs"],
+};
 
 export function parseQuery(raw: string): ParsedQuery {
   const originalQuery = raw.trim();
@@ -372,16 +383,17 @@ export function parseQuery(raw: string): ParsedQuery {
   let isRecent: boolean = false;
   let actor: string | null = null;
   let actorExpansion: string[] = [];
-  const expandedQueries: string[] = [originalQuery];
-  if (correctedRaw.toLowerCase() !== originalQuery.toLowerCase()) {
-    expandedQueries.push(correctedRaw);
-  }
+  let relatedMovies: string[] = [];
+  let relatedArtists: string[] = [];
+  const expandedQueries: string[] = [];
 
   // ── 0. Director Detection ──
   for (const [key, d] of Object.entries(DIRECTOR_DICT)) {
     const escapedKey = key.replace(/[-\/\\^$*+?.()|[\]{}]/g, "\\$&");
     if (new RegExp(`\\b${escapedKey}\\b`, "i").test(lower)) {
       director = d.name;
+      relatedMovies = [...d.movies];
+      relatedArtists = [...d.topComposers];
       break;
     }
   }
@@ -433,6 +445,10 @@ export function parseQuery(raw: string): ParsedQuery {
     if (pattern.test(lower) && !actor && !artist) {
       actor = aGraph.name;
       actorExpansion = aGraph.associatedArtists;
+      relatedMovies = Array.from(new Set([...relatedMovies, ...aGraph.movies]));
+      relatedArtists = Array.from(
+        new Set([...relatedArtists, ...aGraph.associatedArtists]),
+      );
       if (!movie && aGraph.movies.length > 0 && (lower.includes("movie") || lower.includes("new") || lower.includes("song"))) {
         movie = aGraph.movies[0]; // Default to top/latest movie if movie context
       }
@@ -573,7 +589,23 @@ export function parseQuery(raw: string): ParsedQuery {
   else if (language && !songName) intent = "language_top";
   else if (songName) intent = "specific_song";
 
-  // ── Query expansion ──
+  // ── Query expansion (semantic queries come FIRST when intent is semantic) ──
+  const isSemanticIntent = [
+    "director_songs",
+    "actor_songs",
+    "movie_songs",
+    "mood_playlist",
+    "bgm_search",
+    "language_top",
+  ].includes(intent);
+
+  if (!isSemanticIntent) {
+    expandedQueries.push(originalQuery);
+    if (correctedRaw.toLowerCase() !== originalQuery.toLowerCase()) {
+      expandedQueries.push(correctedRaw);
+    }
+  }
+
   switch (intent) {
     case "director_songs":
       if (director) {
@@ -583,7 +615,12 @@ export function parseQuery(raw: string): ParsedQuery {
           const moviesToUse = wantsOdyssey
             ? dObj.movies
             : dObj.movies.filter((m) => m.toLowerCase() !== "the odyssey");
-          dObj.topComposers.forEach((c) => expandedQueries.push(`${c} ${moviesToUse[0] || ""}`.trim()));
+          if (!wantsOdyssey) {
+            relatedMovies = moviesToUse;
+          }
+          dObj.topComposers.forEach((c, idx) =>
+            expandedQueries.push(`${c} ${moviesToUse[idx] || moviesToUse[0] || ""}`.trim()),
+          );
           moviesToUse.slice(0, 3).forEach((m) => expandedQueries.push(`${m} soundtrack`, `${m} songs`));
           dObj.topComposers.forEach((c) => expandedQueries.push(`${c} best`));
         } else {
@@ -644,12 +681,15 @@ export function parseQuery(raw: string): ParsedQuery {
 
     case "mood_playlist":
       if (mood) {
-        const langQ = language ? ` ${language.toLowerCase()}` : "";
-        expandedQueries.push(
-          `${mood}${langQ} songs`,
-          `best ${mood}${langQ} songs`,
-          `${mood} playlist${langQ}`,
-        );
+        const langLower = language ? language.toLowerCase() : "";
+        const anchors = MOOD_ANCHOR_QUERIES[mood] || [];
+        if (langLower) {
+          expandedQueries.push(
+            `${langLower} ${mood} songs`,
+            `best ${langLower} ${mood} songs`,
+          );
+        }
+        expandedQueries.push(...anchors, `${mood}${langLower ? ` ${langLower}` : ""} playlist`);
       }
       break;
 
@@ -710,6 +750,8 @@ export function parseQuery(raw: string): ParsedQuery {
       format,
       songName,
       isRecent,
+      relatedMovies,
+      relatedArtists,
     },
     displayContext,
   };

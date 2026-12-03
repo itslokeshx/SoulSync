@@ -37,6 +37,8 @@ export interface SearchIntentContext {
   format?: string | null;
   language?: string | null;
   yearRange?: [number, number] | null;
+  relatedMovies?: string[];
+  relatedArtists?: string[];
 }
 
 export interface UserPersonalizationContext {
@@ -148,11 +150,13 @@ function computeScore(
     score += 18;
   }
 
-  // Penalize instrumental uploads unless user asked for instrumental / BGM / theme / karaoke
+  // Penalize instrumental uploads unless user asked for instrumental / BGM / film soundtrack
   const qLower = q.toLowerCase();
   const isInstrumentalIntent =
     intentContext?.format === "bgm" ||
-    /\b(instrumental|bgm|piano|theme|ost|karaoke|score|background)\b/i.test(qLower);
+    intentContext?.intent === "director_songs" ||
+    intentContext?.intent === "movie_songs" ||
+    /\b(instrumental|bgm|piano|theme|ost|karaoke|score|background|soundtrack)\b/i.test(qLower);
   if (lang === "instrumental" && !isInstrumentalIntent) {
     score -= 85;
   }
@@ -205,6 +209,20 @@ function computeScore(
     if (intentContext.director) {
       const dLow = intentContext.director.toLowerCase();
       if (album.includes(dLow) || title.includes(dLow)) score += 35;
+    }
+    if (intentContext.relatedMovies?.length || intentContext.relatedArtists?.length) {
+      const matchedMovie = intentContext.relatedMovies?.some(
+        (m) => album.includes(m.toLowerCase()) || title.includes(m.toLowerCase()),
+      );
+      const matchedComposer = intentContext.relatedArtists?.some((a) =>
+        artist.includes(a.toLowerCase()),
+      );
+      if (matchedMovie && matchedComposer) score += 130;
+      else if (matchedMovie || matchedComposer) score += 95;
+      else if (intentContext.intent === "director_songs") {
+        // Demote off-topic tracks when searching a specific director's filmography
+        score -= 140;
+      }
     }
     if (intentContext.format === "bgm") {
       if (/\b(bgm|theme|instrumental|score|background|ost)\b/i.test(title)) {
@@ -266,6 +284,27 @@ function computeScore(
 // ════════════════════════════════════════════════════════════════
 // FACTOR 3 — TITLE MATCH
 // ════════════════════════════════════════════════════════════════
+const TITLE_FILLER_WORDS = new Set([
+  "song",
+  "songs",
+  "hit",
+  "hits",
+  "music",
+  "playlist",
+  "movie",
+  "movies",
+  "film",
+]);
+
+function matchesWordSafely(text: string, token: string): boolean {
+  if (!token) return false;
+  if (token.length <= 4) {
+    const escaped = token.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    return new RegExp(`\\b${escaped}\\b`, "i").test(text);
+  }
+  return text.includes(token);
+}
+
 function titleMatchScore(title: string, query: string): number {
   // Strip common suffix noise that pollutes exact matching:
   // "shape of you (official music video)" → "shape of you"
@@ -278,12 +317,16 @@ function titleMatchScore(title: string, query: string): number {
     .trim();
 
   if (cleanTitle === query) return 60; // exact match
-  if (cleanTitle.startsWith(query)) return 50; // starts with query
-  if (cleanTitle.includes(query)) return 40; // contains exact phrase
+  if (matchesWordSafely(cleanTitle, query)) {
+    if (cleanTitle.startsWith(query)) return 50; // starts with query
+    return 40; // contains exact phrase on word boundary
+  }
 
-  // Word-level matching: how many query words appear in title?
-  const qWords = query.split(/\s+/).filter((w) => w.length > 1);
-  const matches = qWords.filter((w) => cleanTitle.includes(w));
+  // Word-level matching: how many meaningful query words appear in title?
+  const rawWords = query.split(/\s+/).filter((w) => w.length > 1);
+  const meaningful = rawWords.filter((w) => !TITLE_FILLER_WORDS.has(w));
+  const qWords = meaningful.length > 0 ? meaningful : rawWords;
+  const matches = qWords.filter((w) => matchesWordSafely(cleanTitle, w));
   const ratio = qWords.length > 0 ? matches.length / qWords.length : 0;
 
   if (ratio === 1) return 30; // all words match (different order)

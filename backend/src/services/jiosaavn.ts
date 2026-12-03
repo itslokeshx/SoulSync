@@ -609,6 +609,37 @@ export async function getTopCatalogSongsByLanguages(
   }
 }
 
+const CATALOG_STOPWORDS = new Set([
+  "song",
+  "songs",
+  "hit",
+  "hits",
+  "from",
+  "the",
+  "and",
+  "for",
+  "with",
+  "movie",
+  "movies",
+  "film",
+  "films",
+  "playlist",
+  "best",
+  "top",
+  "latest",
+  "new",
+  "music",
+  "track",
+  "tracks",
+  "all",
+  "sad",
+  "party",
+  "chill",
+  "workout",
+  "gym",
+  "romantic",
+]);
+
 export async function searchCatalogSongs(
   queries: string[],
   limit = 30,
@@ -620,21 +651,28 @@ export async function searchCatalogSongs(
   if (cleanQueries.length === 0) return [];
 
   const runSearch = async (): Promise<Song[]> => {
-    const primary = cleanQueries[0];
     const seenIds = new Set<string>();
     const collectedDocs: any[] = [];
 
-    // 1. Fast MongoDB $text lookup across primary + expanded queries
+    // 1. Fast MongoDB $text lookup using meaningful non-stopword tokens only
     try {
-      const textQuery = Array.from(
-        new Set(cleanQueries.slice(0, 3).join(" ").split(/\s+/).filter((w) => w.length >= 2)),
-      ).join(" ");
-      if (textQuery) {
+      const meaningfulTokens = Array.from(
+        new Set(
+          cleanQueries
+            .slice(0, 3)
+            .join(" ")
+            .toLowerCase()
+            .split(/\s+/)
+            .map((w) => w.replace(/[^a-z0-9']/gi, ""))
+            .filter((w) => w.length >= 2 && !CATALOG_STOPWORDS.has(w)),
+        ),
+      );
+      if (meaningfulTokens.length > 0) {
         const textDocs = await SongCatalog.find(
-          { $text: { $search: textQuery } },
+          { $text: { $search: meaningfulTokens.join(" ") } },
           { score: { $meta: "textScore" } },
         )
-          .sort({ playCount: -1, score: { $meta: "textScore" } })
+          .sort({ score: { $meta: "textScore" }, playCount: -1 })
           .limit(limit)
           .lean();
         for (const doc of textDocs) {
@@ -648,28 +686,31 @@ export async function searchCatalogSongs(
       // $text index may still be building on first boot; fall through to regex fallback
     }
 
-    // 2. Multi-token AND regex lookup for exact phrases / partial matches / typos
-    if (collectedDocs.length < 10) {
-      const tokens = primary
+    // 2. Multi-token AND regex lookup across up to 3 clean queries
+    for (const qItem of cleanQueries.slice(0, 3)) {
+      if (collectedDocs.length >= Math.min(limit, 15)) break;
+      const tokens = qItem
+        .toLowerCase()
         .split(/\s+/)
+        .filter((t) => t.length >= 2 && !CATALOG_STOPWORDS.has(t))
         .map((t) => t.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"))
-        .filter((t) => t.length >= 2)
         .slice(0, 4);
 
-      if (tokens.length > 0) {
-        const andConditions = tokens.map((tok) => {
-          const rx = new RegExp(tok, "i");
-          return { $or: [{ name: rx }, { primaryArtists: rx }, { album: rx }] };
-        });
-        const regexDocs = await SongCatalog.find({ $and: andConditions })
-          .sort({ playCount: -1 })
-          .limit(limit)
-          .lean();
-        for (const doc of regexDocs) {
-          if (doc?.songId && !seenIds.has(doc.songId)) {
-            seenIds.add(doc.songId);
-            collectedDocs.push(doc);
-          }
+      if (tokens.length === 0) continue;
+      const andConditions = tokens.map((tok) => {
+        // Short tokens require word boundary so "sad" never matches "Sadi Gali" or "Sadka"
+        const rx =
+          tok.length <= 4 ? new RegExp(`\\b${tok}\\b`, "i") : new RegExp(tok, "i");
+        return { $or: [{ name: rx }, { primaryArtists: rx }, { album: rx }] };
+      });
+      const regexDocs = await SongCatalog.find({ $and: andConditions })
+        .sort({ playCount: -1 })
+        .limit(limit)
+        .lean();
+      for (const doc of regexDocs) {
+        if (doc?.songId && !seenIds.has(doc.songId)) {
+          seenIds.add(doc.songId);
+          collectedDocs.push(doc);
         }
       }
     }
@@ -913,11 +954,20 @@ const SONG_TITLE_MIRROR_NAMES = new Set([
   "espresso",
 ]);
 
+const SPAM_ARTIST_SUFFIX_REGEX =
+  /\b(noises?|sound effects?|tribute|karaoke|lullab(?:y|ies)|8d|nightcore|slowed|reverb|ringtone|music box|cover band|cover masters|cover kingdom|lo-?fi beats?|chill beats?|piano covers?|instrumental covers?)\b/i;
+
 export function isSpamOrLabelArtist(rawName: string): boolean {
   const lower = decodeHtmlEntities(rawName || "").trim().toLowerCase();
   if (!lower) return true;
   if (SPAM_OR_LABEL_ARTIST_PATTERNS.some((p) => lower.includes(p))) return true;
-  if (SONG_TITLE_MIRROR_NAMES.has(lower)) return true;
+  if (SPAM_ARTIST_SUFFIX_REGEX.test(lower)) return true;
+  if (
+    SONG_TITLE_MIRROR_NAMES.has(lower) ||
+    Array.from(SONG_TITLE_MIRROR_NAMES).some((t) => lower.startsWith(`${t} `))
+  ) {
+    return true;
+  }
   return false;
 }
 

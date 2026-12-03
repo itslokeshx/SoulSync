@@ -51,7 +51,7 @@ router.get("/", softAuth, async (req: SoftAuthRequest, res: Response): Promise<v
   }
 
   const userId = req.userId;
-  const cacheKey = `search:v9:${q.toLowerCase()}:${lang}:${userId || "guest"}`;
+  const cacheKey = `search:v10:${q.toLowerCase()}:${lang}:${userId || "guest"}`;
   try {
     const hit = await redisGet(cacheKey);
     if (hit) {
@@ -85,10 +85,18 @@ router.get("/", softAuth, async (req: SoftAuthRequest, res: Response): Promise<v
       ].includes(parsed.intent);
 
       // Build deduplicated query list prioritizing semantic expansions when applicable
+      const langMoodBoost =
+        parsed.intent === "mood_playlist" &&
+        lang &&
+        !parsed.entities.language &&
+        parsed.entities.mood
+          ? [`${lang} ${parsed.entities.mood} songs`, `best ${lang} ${parsed.entities.mood} songs`]
+          : [];
+
       const combinedQueries = Array.from(
         new Set(
           (isSemanticIntent
-            ? [...parsed.expandedQueries, ...queries]
+            ? [...langMoodBoost, ...parsed.expandedQueries, ...queries]
             : [...queries, ...parsed.expandedQueries]
           )
             .map((s) => s.trim())
@@ -110,7 +118,17 @@ router.get("/", softAuth, async (req: SoftAuthRequest, res: Response): Promise<v
       ).slice(0, 8);
 
       const entityQueryTarget =
-        parsed.entities.artist || parsed.entities.movie || primaryQuery;
+        parsed.entities.artist ||
+        parsed.entities.movie ||
+        parsed.entities.relatedMovies?.[0] ||
+        primaryQuery;
+      const artistSearchTarget =
+        parsed.entities.artist ||
+        parsed.entities.relatedArtists?.[0] ||
+        (isSemanticIntent ? primaryQuery : q);
+      const catalogQueries = isSemanticIntent
+        ? combinedQueries.slice(0, 4)
+        : [q, parsed.normalizedQuery, primaryQuery, ...fallbackQueries];
 
       // Phase 1: all upstream + local SongCatalog sources in parallel
       const [
@@ -127,9 +145,9 @@ router.get("/", softAuth, async (req: SoftAuthRequest, res: Response): Promise<v
         fallbackQueries.length > 0
           ? Promise.allSettled(fallbackQueries.map((fq) => searchSongs(fq, 30)))
           : Promise.resolve([]),
-        searchCatalogSongs([q, parsed.normalizedQuery, primaryQuery, ...fallbackQueries], 35),
+        searchCatalogSongs(catalogQueries, 35),
         searchAll(entityQueryTarget),
-        searchArtists(parsed.entities.artist || q, 8),
+        searchArtists(artistSearchTarget, 8),
         searchAlbums(parsed.entities.movie || entityQueryTarget, 50),
       ]);
 
@@ -381,6 +399,8 @@ router.get("/", softAuth, async (req: SoftAuthRequest, res: Response): Promise<v
           format: parsed.entities.format,
           language: parsed.entities.language,
           yearRange: parsed.entities.yearRange,
+          relatedMovies: parsed.entities.relatedMovies,
+          relatedArtists: parsed.entities.relatedArtists,
         },
       ) as Song[];
       // Cache the full ranked pool (up to 100) so any future request can get its own limit
@@ -522,7 +542,7 @@ router.get("/suggestions", async (req: any, res: Response): Promise<void> => {
       return;
     }
 
-    const cacheKey = `suggest:v3:${q.toLowerCase()}`;
+    const cacheKey = `suggest:v4:${q.toLowerCase()}`;
     const payload = await cache.getOrSet(
       cacheKey,
       30,
