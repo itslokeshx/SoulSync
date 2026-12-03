@@ -112,7 +112,7 @@ export async function redisIncr(key: string): Promise<number> {
 }
 
 // Cleanup expired memory entries every 5 minutes
-setInterval(() => {
+const cleanupTimer = setInterval(() => {
   const now = Date.now();
   for (const [key, entry] of memoryStore) {
     if (entry.expiresAt && now > entry.expiresAt) {
@@ -120,3 +120,4 @@ setInterval(() => {
     }
   }
 }, 300000);
+if (cleanupTimer.unref) cleanupTimer.unref();

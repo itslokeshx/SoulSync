@@ -237,11 +237,9 @@ async function fetchDirect(url: string, timeout = DIRECT_TIMEOUT): Promise<any> 
     const res = await fetch(url, {
       signal: ctrl.signal,
       headers: {
-        "User-Agent":
-          "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+        "User-Agent": "Mozilla/5.0",
         Referer: "https://www.jiosaavn.com/",
         Accept: "application/json, text/plain, */*",
-        "Accept-Language": "en-IN,en;q=0.9,hi;q=0.8",
       },
     });
     clearTimeout(t);
@@ -1347,7 +1345,7 @@ export async function getSuggestions(
   const direct = await fetchDirectCall(
     "reco.getreco",
     { pid: songId },
-    { includeCtx: false },
+    { v4: true, includeCtx: false },
   );
 
   let rawList: any[] = [];
