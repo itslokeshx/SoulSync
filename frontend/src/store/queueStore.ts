@@ -63,7 +63,7 @@ export const useQueueStore = create<QueueState & QueueActions>((set, get) => ({
       const newIndex = index < s.queueIndex ? s.queueIndex - 1 : s.queueIndex;
       return {
         queue: newQueue,
-        queueIndex: Math.min(newIndex, newQueue.length - 1),
+        queueIndex: Math.max(0, Math.min(newIndex, newQueue.length - 1)),
       };
     }),
 
@@ -133,9 +133,11 @@ export const useQueueStore = create<QueueState & QueueActions>((set, get) => ({
     const s = get();
     if (s.history.length > 0) {
       const prev = s.history[0];
+      const matchedIdx = s.queue.findIndex((q) => q.id === prev.id);
       set((state) => ({
         history: state.history.slice(1),
-        queueIndex: Math.max(0, state.queueIndex - 1),
+        queueIndex:
+          matchedIdx >= 0 ? matchedIdx : Math.max(0, state.queueIndex - 1),
       }));
       return prev;
     }

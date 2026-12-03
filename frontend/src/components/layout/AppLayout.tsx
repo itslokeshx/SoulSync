@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback } from "react";
+import { useState, useEffect, useCallback, useMemo } from "react";
 import { Outlet, useNavigate, useLocation } from "react-router-dom";
 import { AnimatePresence } from "framer-motion";
 import { Search, Music2, ChevronLeft, WifiOff, Download } from "lucide-react";
@@ -14,6 +14,7 @@ import { ContextMenu } from "../ui/ContextMenu";
 import { AIPlaylistModal } from "../ui/AIPlaylistModal";
 import { AnnouncementModal } from "../ui/AnnouncementModal";
 import { AnnouncementPanel } from "../ui/AnnouncementPanel";
+import { ErrorBoundary } from "../ErrorBoundary";
 import { AppContext } from "../../context/AppContext";
 import { useAuthGate } from "../../hooks/useAuthGate";
 import { useLikedSongs } from "../../hooks";
@@ -28,6 +29,173 @@ import * as api from "../../api/backend";
 import { normalizeSongs } from "../../utils/normalizeSong";
 import toast from "react-hot-toast";
 import { useAnnouncements } from "../../hooks/useAnnouncements";
+
+function QueuePanelContainer({ onClose }: { onClose: () => void }) {
+  const currentSong = usePlayerStore((s) => s.currentSong);
+  const playSong = usePlayerStore((s) => s.playSong);
+  const queue = useQueueStore((s) => s.queue);
+  const queueIndex = useQueueStore((s) => s.queueIndex);
+  const setQueue = useQueueStore((s) => s.setQueue);
+  const move = useQueueStore((s) => s.move);
+  const remove = useQueueStore((s) => s.remove);
+
+  if (!currentSong) return null;
+
+  return (
+    <QueuePanel
+      queue={queue}
+      queueIndex={queueIndex}
+      currentSong={currentSong}
+      onClose={onClose}
+      onJump={(idx) => {
+        const s = queue[idx];
+        if (s) {
+          setQueue(queue, idx);
+          playSong(s);
+        }
+      }}
+      onMove={move}
+      onRemove={remove}
+    />
+  );
+}
+
+function PlayerBarContainer({
+  likedSongs,
+  onLike,
+  onNext,
+  onPrev,
+  onOpenFullscreen,
+  onToggleQueue,
+  queueOpen,
+}: {
+  likedSongs: Record<string, any>;
+  onLike: (song: any) => void;
+  onNext: () => void;
+  onPrev: () => void;
+  onOpenFullscreen: () => void;
+  onToggleQueue: () => void;
+  queueOpen: boolean;
+}) {
+  const { handleSeek } = usePlayer();
+  const currentSong = usePlayerStore((s) => s.currentSong);
+  const isPlaying = usePlayerStore((s) => s.isPlaying);
+  const currentTime = usePlayerStore((s) => s.currentTime);
+  const duration = usePlayerStore((s) => s.duration);
+  const volume = usePlayerStore((s) => s.volume);
+  const isShuffle = usePlayerStore((s) => s.isShuffle);
+  const repeatMode = usePlayerStore((s) => s.repeatMode);
+  const togglePlay = usePlayerStore((s) => s.togglePlay);
+  const setVolume = usePlayerStore((s) => s.setVolume);
+  const toggleShuffle = usePlayerStore((s) => s.toggleShuffle);
+  const cycleRepeat = usePlayerStore((s) => s.cycleRepeat);
+
+  return (
+    <PlayerBar
+      currentSong={currentSong}
+      isPlaying={isPlaying}
+      currentTime={currentTime}
+      duration={duration}
+      volume={volume}
+      shuffle={isShuffle}
+      repeat={repeatMode}
+      likedSongs={likedSongs}
+      onPlayPause={togglePlay}
+      onSeek={handleSeek}
+      onSeekStart={() => {}}
+      onSeekEnd={() => {}}
+      onVolume={setVolume}
+      onPrev={onPrev}
+      onNext={onNext}
+      onShuffle={toggleShuffle}
+      onRepeat={cycleRepeat}
+      onLike={onLike}
+      onOpenFullscreen={onOpenFullscreen}
+      onToggleQueue={onToggleQueue}
+      queueOpen={queueOpen}
+    />
+  );
+}
+
+function NowPlayingContainer({
+  isOpen,
+  onOpen,
+  onClose,
+  likedSongs,
+  onLike,
+  onNext,
+  onPrev,
+}: {
+  isOpen: boolean;
+  onOpen: () => void;
+  onClose: () => void;
+  likedSongs: Record<string, any>;
+  onLike: (song: any) => void;
+  onNext: () => void;
+  onPrev: () => void;
+}) {
+  const { handleSeek } = usePlayer();
+  const currentSong = usePlayerStore((s) => s.currentSong);
+  const isPlaying = usePlayerStore((s) => s.isPlaying);
+  const currentTime = usePlayerStore((s) => s.currentTime);
+  const duration = usePlayerStore((s) => s.duration);
+  const volume = usePlayerStore((s) => s.volume);
+  const isShuffle = usePlayerStore((s) => s.isShuffle);
+  const repeatMode = usePlayerStore((s) => s.repeatMode);
+  const togglePlay = usePlayerStore((s) => s.togglePlay);
+  const setVolume = usePlayerStore((s) => s.setVolume);
+  const toggleShuffle = usePlayerStore((s) => s.toggleShuffle);
+  const cycleRepeat = usePlayerStore((s) => s.cycleRepeat);
+  const playSong = usePlayerStore((s) => s.playSong);
+
+  const queue = useQueueStore((s) => s.queue);
+  const queueIndex = useQueueStore((s) => s.queueIndex);
+  const setQueue = useQueueStore((s) => s.setQueue);
+  const move = useQueueStore((s) => s.move);
+  const remove = useQueueStore((s) => s.remove);
+  const shuffle = useQueueStore((s) => s.shuffle);
+
+  if (!currentSong) return null;
+
+  return (
+    <NowPlayingView
+      isOpen={isOpen}
+      onOpen={onOpen}
+      currentSong={currentSong}
+      isPlaying={isPlaying}
+      currentTime={currentTime}
+      duration={duration}
+      volume={volume}
+      shuffle={isShuffle}
+      repeat={repeatMode}
+      liked={!!likedSongs[currentSong.id]}
+      onClose={onClose}
+      onPlayPause={togglePlay}
+      onSeek={handleSeek}
+      onSeekStart={() => {}}
+      onSeekEnd={() => {}}
+      onVolume={setVolume}
+      onPrev={onPrev}
+      onNext={onNext}
+      onShuffle={toggleShuffle}
+      onRepeat={cycleRepeat}
+      onLike={onLike}
+      onPlaySong={(song) => playSong(song)}
+      queue={queue}
+      queueIndex={queueIndex}
+      onJump={(idx) => {
+        const s = queue[idx];
+        if (s) {
+          setQueue(queue, idx);
+          playSong(s);
+        }
+      }}
+      onMove={move}
+      onRemove={remove}
+      onShuffleQueue={shuffle}
+    />
+  );
+}
 
 export function AppLayout() {
   const navigate = useNavigate();
@@ -49,33 +217,23 @@ export function AppLayout() {
     setNpOpen(false);
   }, [location.pathname]);
 
-  const { handleSeek } = usePlayer();
-
-  const {
-    currentSong,
-    isPlaying,
-    volume,
-    isShuffle,
-    repeatMode,
-    currentTime,
-    duration,
-    togglePlay,
-    setVolume,
-    toggleShuffle,
-    cycleRepeat,
-    playSong,
-    seekTo,
-    pause,
-    setPlayerExpanded,
-  } = usePlayerStore();
+  const currentSong = usePlayerStore((s) => s.currentSong);
+  const isPlaying = usePlayerStore((s) => s.isPlaying);
+  const repeatMode = usePlayerStore((s) => s.repeatMode);
+  const togglePlay = usePlayerStore((s) => s.togglePlay);
+  const playSong = usePlayerStore((s) => s.playSong);
+  const pause = usePlayerStore((s) => s.pause);
+  const setPlayerExpanded = usePlayerStore((s) => s.setPlayerExpanded);
 
   // Sync local npOpen to store isPlayerExpanded
   useEffect(() => {
     setPlayerExpanded(npOpen);
   }, [npOpen, setPlayerExpanded]);
 
-  const { queue, queueIndex, next, prev, move, remove, shuffle, setQueue, addLast } =
-    useQueueStore();
+  const next = useQueueStore((s) => s.next);
+  const prev = useQueueStore((s) => s.prev);
+  const setQueue = useQueueStore((s) => s.setQueue);
+  const addLast = useQueueStore((s) => s.addLast);
 
   const [likedSongs, toggleLike, setAllLiked] = useLikedSongs(isAuthenticated);
   const sidebarCollapsed = useUIStore((s) => s.sidebarCollapsed);
@@ -188,25 +346,42 @@ export function AppLayout() {
     }
   }, [next, repeatMode, playSong, addLast, pause]);
 
-  const appContextValue = {
-    currentSong,
-    isPlaying,
-    playSong: (song: any, songs?: any[]) => {
-      if (songs)
-        setQueue(
-          songs,
-          songs.findIndex((s) => s.id === song.id),
-        );
-      playSong(song);
-    },
-    likedSongs,
-    handleLike,
-    setLikedSongs: setAllLiked,
-    recentlyPlayed: [], // Could bridge to queueStore.history if needed
-    handlePlayPause: togglePlay,
-    addToQueue: (song: any) => useQueueStore.getState().addLast(song),
-    playNext: (song: any) => useQueueStore.getState().addNext(song),
-  };
+  const handlePrev = useCallback(() => {
+    const p = prev();
+    if (p) playSong(p);
+  }, [prev, playSong]);
+
+  const appContextValue = useMemo(
+    () => ({
+      currentSong,
+      isPlaying,
+      playSong: (song: any, songs?: any[]) => {
+        if (songs)
+          setQueue(
+            songs,
+            songs.findIndex((s) => s.id === song.id),
+          );
+        playSong(song);
+      },
+      likedSongs,
+      handleLike,
+      setLikedSongs: setAllLiked,
+      recentlyPlayed: [], // Could bridge to queueStore.history if needed
+      handlePlayPause: togglePlay,
+      addToQueue: (song: any) => useQueueStore.getState().addLast(song),
+      playNext: (song: any) => useQueueStore.getState().addNext(song),
+    }),
+    [
+      currentSong,
+      isPlaying,
+      playSong,
+      setQueue,
+      likedSongs,
+      handleLike,
+      setAllLiked,
+      togglePlay,
+    ],
+  );
 
   return (
     <AppContext.Provider value={appContextValue}>
@@ -280,7 +455,9 @@ export function AppLayout() {
           <main
             className={`flex-1 overflow-y-auto ${!isSearchPage ? "px-4 md:px-8 pb-48 md:pb-24" : ""}`}
           >
-            <Outlet />
+            <ErrorBoundary scope="route" resetKey={location.pathname}>
+              <Outlet />
+            </ErrorBoundary>
           </main>
 
           {/* ── Offline Overlay — covers content, NOT PlayerBar/MobileNav ── */}
@@ -327,90 +504,29 @@ export function AppLayout() {
 
         {/* Overlays & Player */}
         {queueOpen && currentSong && (
-          <QueuePanel
-            queue={queue}
-            queueIndex={queueIndex}
-            currentSong={currentSong}
-            onClose={() => setQueueOpen(false)}
-            onJump={(idx) => {
-              const s = queue[idx];
-              if (s) {
-                setQueue(queue, idx);
-                playSong(s);
-              }
-            }}
-            onMove={move}
-            onRemove={remove}
-          />
+          <QueuePanelContainer onClose={() => setQueueOpen(false)} />
         )}
 
-        <PlayerBar
-          currentSong={currentSong}
-          isPlaying={isPlaying}
-          currentTime={currentTime}
-          duration={duration}
-          volume={volume}
-          shuffle={isShuffle}
-          repeat={repeatMode}
+        <PlayerBarContainer
           likedSongs={likedSongs}
-          onPlayPause={togglePlay}
-          onSeek={handleSeek}
-          onSeekStart={() => {}}
-          onSeekEnd={() => {}}
-          onVolume={setVolume}
-          onPrev={() => {
-            const p = prev();
-            if (p) playSong(p);
-          }}
-          onNext={handleNext}
-          onShuffle={toggleShuffle}
-          onRepeat={cycleRepeat}
           onLike={handleLike}
+          onPrev={handlePrev}
+          onNext={handleNext}
           onOpenFullscreen={() => setNpOpen(true)}
-          onToggleQueue={() => setQueueOpen(!queueOpen)}
+          onToggleQueue={() => setQueueOpen((q) => !q)}
           queueOpen={queueOpen}
         />
 
         <AnimatePresence>
           {currentSong && npOpen && (
-            <NowPlayingView
+            <NowPlayingContainer
               isOpen={npOpen}
               onOpen={() => setNpOpen(true)}
-              currentSong={currentSong}
-              isPlaying={isPlaying}
-              currentTime={currentTime}
-              duration={duration}
-              volume={volume}
-              shuffle={isShuffle}
-              repeat={repeatMode}
-              liked={!!likedSongs[currentSong.id]}
               onClose={() => setNpOpen(false)}
-              onPlayPause={togglePlay}
-              onSeek={handleSeek}
-              onSeekStart={() => {}}
-              onSeekEnd={() => {}}
-              onVolume={setVolume}
-              onPrev={() => {
-                const p = prev();
-                if (p) playSong(p);
-              }}
-              onNext={handleNext}
-              onShuffle={toggleShuffle}
-              onRepeat={cycleRepeat}
+              likedSongs={likedSongs}
               onLike={handleLike}
-              onPlaySong={(song) => playSong(song)}
-              queue={queue}
-              queueIndex={queueIndex}
-              onJump={(idx) => {
-                const s = queue[idx];
-                if (s) {
-                  setQueue(queue, idx);
-                  playSong(s);
-                }
-              }}
-              onMove={move}
-              onRemove={remove}
-              onShuffleQueue={shuffle}
+              onPrev={handlePrev}
+              onNext={handleNext}
             />
           )}
         </AnimatePresence>

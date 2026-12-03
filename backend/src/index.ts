@@ -1,12 +1,15 @@
 import "dotenv/config";
-import express from "express";
+import express, { NextFunction, Request, Response } from "express";
 import { createServer } from "http";
 import cors from "cors";
 import helmet from "helmet";
 import cookieParser from "cookie-parser";
+import mongoose from "mongoose";
 import winston from "winston";
-import { connectMongoDB } from "./services/mongodb.js";
+import { connectMongoDB, stopMongoReconnect } from "./services/mongodb.js";
 import { initializeSocket } from "./socket/index.js";
+import { stopRoomCleanup } from "./socket/roomHandlers.js";
+import { isAllowedOrigin } from "./utils/cors.js";
 import authRoutes from "./routes/auth.js";
 import searchRoutes from "./routes/search.js";
 import playlistRoutes from "./routes/playlist.js";
@@ -69,19 +72,7 @@ app.use(
 app.use(
   cors({
     origin: (origin, callback) => {
-      // Allow requests with no origin (mobile apps, curl, etc.)
-      if (!origin) return callback(null, true);
-
-      const isAllowed =
-        origin === "https://localhost" ||
-        origin === "capacitor://localhost" ||
-        origin === "http://localhost" ||
-        origin === "file://" ||
-        origin === FRONTEND_URL ||
-        /^http:\/\/localhost:\d+$/.test(origin) ||
-        /\.vercel\.app$/.test(origin);
-
-      if (isAllowed) {
+      if (isAllowedOrigin(origin, FRONTEND_URL)) {
         return callback(null, true);
       }
 
@@ -89,7 +80,7 @@ app.use(
       callback(new Error("Not allowed by CORS"));
     },
     credentials: true,
-    allowedHeaders: ["Content-Type", "Authorization", "Accept", "x-admin-secret"],
+    allowedHeaders: ["Content-Type", "Authorization", "Accept"],
   }),
 );
 app.use(express.json({ limit: "5mb" }));
@@ -124,9 +115,33 @@ app.get("/health", (_req, res) => {
   res.json({
     status: "ok",
     timestamp: new Date().toISOString(),
+    dbReady: mongoose.connection.readyState === 1,
     musicProvider: getProviderHealth(),
   });
 });
+
+// Global error middleware (handles sync throws, CORS errors, and invalid JSON/payload sizes)
+app.use((err: any, _req: Request, res: Response, _next: NextFunction) => {
+  if (res.headersSent) return;
+  if (err?.message === "Not allowed by CORS") {
+    res.status(403).json({ error: "Origin not allowed by CORS" });
+    return;
+  }
+  if (err?.type === "entity.too.large") {
+    res.status(413).json({ error: "Request payload too large" });
+    return;
+  }
+  if (err instanceof SyntaxError && (err as any)?.status === 400) {
+    res.status(400).json({ error: "Malformed JSON request body" });
+    return;
+  }
+  logger.error("[Express] Unhandled route error:", err);
+  res.status(500).json({ error: "Internal server error" });
+});
+
+let keepAliveTimer: ReturnType<typeof setInterval> | null = null;
+let warmTimer: ReturnType<typeof setTimeout> | null = null;
+let isShuttingDown = false;
 
 // ── Keep-alive self-ping to prevent Render free-tier sleep ───────────────
 function startKeepAlive() {
@@ -140,20 +155,78 @@ function startKeepAlive() {
   const url = `${base.replace(/\/+$/, "")}/health`;
   const INTERVAL = 13 * 60 * 1000; // every 13 minutes (Render sleeps after 15)
 
-  setInterval(async () => {
+  keepAliveTimer = setInterval(async () => {
     try {
-      const res = await fetch(url);
+      const res = await fetch(url, { signal: AbortSignal.timeout(10_000) });
       logger.info(`[KeepAlive] Pinged ${url} → ${res.status}`);
     } catch (err) {
       logger.warn(`[KeepAlive] Ping failed: ${(err as Error).message}`);
     }
   }, INTERVAL);
+  keepAliveTimer.unref?.();
 
   logger.info(`[KeepAlive] Self-ping active every 13 min → ${url}`);
 }
 
 // Initialize Socket.io
-initializeSocket(httpServer);
+const io = initializeSocket(httpServer);
+
+function validateEnv(): void {
+  const requiredInProd = [
+    "JWT_SECRET",
+    "MONGODB_URI",
+    "ADMIN_SECRET",
+    "ADMIN_JWT_SECRET",
+  ];
+  const missing = requiredInProd.filter((k) => !process.env[k]?.trim());
+  if (missing.length === 0) return;
+
+  if (process.env.NODE_ENV === "production") {
+    logger.error(
+      `[Startup] Missing required production env vars: ${missing.join(", ")}`,
+    );
+    process.exit(1);
+  } else {
+    logger.warn(`[Startup] Missing env vars in dev: ${missing.join(", ")}`);
+  }
+}
+
+async function shutdown(signal: string, exitCode = 0): Promise<void> {
+  if (isShuttingDown) return;
+  isShuttingDown = true;
+  logger.info(`[Shutdown] Received ${signal}, shutting down gracefully...`);
+
+  const forceTimer = setTimeout(() => {
+    logger.error("[Shutdown] Forced exit after 10s timeout");
+    process.exit(exitCode || 1);
+  }, 10_000);
+  forceTimer.unref?.();
+
+  if (keepAliveTimer) clearInterval(keepAliveTimer);
+  if (warmTimer) clearTimeout(warmTimer);
+  stopRoomCleanup();
+  stopMongoReconnect();
+
+  await new Promise<void>((resolve) => {
+    io.close(() => resolve());
+  });
+  await new Promise<void>((resolve) => {
+    httpServer.close(() => resolve());
+  });
+  await mongoose.disconnect().catch(() => {});
+
+  process.exit(exitCode);
+}
+
+process.on("SIGTERM", () => void shutdown("SIGTERM", 0));
+process.on("SIGINT", () => void shutdown("SIGINT", 0));
+process.on("unhandledRejection", (reason) => {
+  logger.error("[Process] Unhandled Promise Rejection:", reason);
+});
+process.on("uncaughtException", (err) => {
+  logger.error("[Process] Uncaught Exception:", err);
+  void shutdown("uncaughtException", 1);
+});
 
 // Connect to MongoDB and start server
 const PORT = Number.parseInt(process.env.PORT || "4000", 10);
@@ -170,6 +243,7 @@ function handleListenError(error: NodeJS.ErrnoException) {
 }
 
 async function start() {
+  validateEnv();
   await connectMongoDB();
 
   httpServer.once("error", handleListenError);
@@ -186,42 +260,45 @@ async function start() {
     // Start keep-alive after server boots
     startKeepAlive();
 
-    // Warm the top 20 search queries 10s after boot so first real users
-    // get instant cached results instead of a cold-start wait.
-    const WARM_QUERIES = [
-      "arijit singh",
-      "ar rahman",
-      "anirudh ravichander",
-      "shreya ghoshal",
-      "diljit dosanjh",
-      "ap dhillon",
-      "atif aslam",
-      "badshah",
-      "trending songs 2024",
-      "bollywood hits",
-      "punjabi songs",
-      "sad songs",
-      "party songs",
-      "chill lofi songs",
-      "romantic songs",
-      "tamil hits",
-      "telugu songs",
-      "english hits 2024",
-      "gym workout songs",
-      "devotional songs",
-    ];
-    setTimeout(async () => {
-      logger.info("[CacheWarm] Starting background search cache warm-up…");
-      for (const q of WARM_QUERIES) {
-        try {
-          await enhancedSearch(q, "all", 20);
-          await new Promise((r) => setTimeout(r, 400)); // gentle pacing
-        } catch {
-          // Non-fatal – silently skip
+    // Opt-in search cache warm-up so cold boots stay lightweight on free-tier hosts
+    if (process.env.ENABLE_CACHE_WARM === "true") {
+      const WARM_QUERIES = [
+        "arijit singh",
+        "ar rahman",
+        "anirudh ravichander",
+        "shreya ghoshal",
+        "diljit dosanjh",
+        "ap dhillon",
+        "atif aslam",
+        "badshah",
+        "trending songs 2024",
+        "bollywood hits",
+        "punjabi songs",
+        "sad songs",
+        "party songs",
+        "chill lofi songs",
+        "romantic songs",
+        "tamil hits",
+        "telugu songs",
+        "english hits 2024",
+        "gym workout songs",
+        "devotional songs",
+      ];
+      warmTimer = setTimeout(async () => {
+        logger.info("[CacheWarm] Starting background search cache warm-up…");
+        for (const q of WARM_QUERIES) {
+          if (isShuttingDown) break;
+          try {
+            await enhancedSearch(q, "all", 20);
+            await new Promise((r) => setTimeout(r, 400)); // gentle pacing
+          } catch {
+            // Non-fatal – silently skip
+          }
         }
-      }
-      logger.info("[CacheWarm] Done warming search cache.");
-    }, 10_000);
+        logger.info("[CacheWarm] Done warming search cache.");
+      }, 10_000);
+      warmTimer.unref?.();
+    }
   });
 }
 

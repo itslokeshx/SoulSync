@@ -514,10 +514,10 @@ router.post(
   async (req: SoftAuthRequest, res: Response): Promise<void> => {
     const isSSE =
       (req.headers.accept || "").includes("text/event-stream") ||
-      req.body.stream === true;
+      req.body?.stream === true;
 
     try {
-      const { songs, mood, targetCount, playlistName: providedPlaylistName } = req.body;
+      const { songs, mood, targetCount, playlistName: providedPlaylistName } = req.body || {};
       const maxSongs = Math.min(parseInt(targetCount) || 20, MAX_TARGET_COUNT);
       const hasSongsInput = Array.isArray(songs)
         ? songs.length > 0

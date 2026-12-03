@@ -227,22 +227,17 @@ export default function LoginPage() {
       return;
     }
     setGoogleLoading(true);
-    let lastError: any;
-    for (let attempt = 1; attempt <= 2; attempt++) {
-      try {
-        const { isNewUser } = await login(cred);
-        navigate(isNewUser ? "/onboarding" : returnTo, { replace: true });
-        return;
-      } catch (err: any) {
-        lastError = err;
-        if (attempt < 2) await new Promise((r) => setTimeout(r, 800));
-      }
+    try {
+      const { isNewUser } = await login(cred);
+      navigate(isNewUser ? "/onboarding" : returnTo, { replace: true });
+      return;
+    } catch (err: any) {
+      const msg = err?.response?.data?.error || "Google sign-in failed";
+      toast.error(`${msg}. Try signing in with email instead.`);
+      // Auto-switch to email login tab so user has a fallback
+      setAuthState("login");
+      setGoogleLoading(false);
     }
-    const msg = lastError?.response?.data?.error || "Google sign-in failed";
-    toast.error(`${msg}. Try signing in with email instead.`);
-    // Auto-switch to email login tab so user has a fallback
-    setAuthState("login");
-    setGoogleLoading(false);
   };
 
   const handleNativeGoogle = async () => {

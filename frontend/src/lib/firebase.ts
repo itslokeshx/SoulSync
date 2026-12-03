@@ -1,5 +1,5 @@
-import { initializeApp, getApps, getApp, FirebaseApp } from "firebase/app";
-import { getAnalytics, Analytics, isSupported } from "firebase/analytics";
+import type { FirebaseApp } from "firebase/app";
+import type { Analytics } from "firebase/analytics";
 
 export const firebaseConfig = {
   apiKey: "AIzaSyDoarTioqVF-zGVZ8gGwynCesUqqz6am_w",
@@ -15,14 +15,15 @@ let appInstance: FirebaseApp | null = null;
 let analyticsInstance: Analytics | null = null;
 let analyticsPromise: Promise<Analytics | null> | null = null;
 
-export function getFirebaseApp(): FirebaseApp | null {
+export async function getFirebaseApp(): Promise<FirebaseApp | null> {
   if (typeof window === "undefined") return null;
   try {
     if (!appInstance) {
+      const { initializeApp, getApps, getApp } = await import("firebase/app");
       appInstance = getApps().length === 0 ? initializeApp(firebaseConfig) : getApp();
     }
     return appInstance;
-  } catch (err) {
+  } catch {
     return null;
   }
 }
@@ -34,13 +35,14 @@ export async function getWebAnalytics(): Promise<Analytics | null> {
 
   analyticsPromise = (async () => {
     try {
+      const { getAnalytics, isSupported } = await import("firebase/analytics");
       const supported = await isSupported();
       if (!supported) return null;
-      const firebaseApp = getFirebaseApp();
+      const firebaseApp = await getFirebaseApp();
       if (!firebaseApp) return null;
       analyticsInstance = getAnalytics(firebaseApp);
       return analyticsInstance;
-    } catch (err) {
+    } catch {
       return null;
     }
   })();

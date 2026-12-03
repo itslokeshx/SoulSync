@@ -74,6 +74,7 @@ async function sendNtfyNotification(feedback: any) {
           "Content-Type": "application/json",
         },
         body: JSON.stringify(payload),
+        signal: AbortSignal.timeout(4000),
       });
 
       if (resp.ok) {
@@ -99,6 +100,7 @@ async function sendNtfyNotification(feedback: any) {
           "Tags": `incoming_envelope,${iconTag}`,
         },
         body: message,
+        signal: AbortSignal.timeout(4000),
       });
 
       if (!respFallback.ok) {
@@ -130,11 +132,10 @@ export const FeedbackService = {
 
     const populated = await Feedback.findById(created._id).populate("userId", "name email username").lean();
 
-    try {
-      await sendNtfyNotification(populated || created);
-    } catch (err) {
+    // Dispatch webhook in the background so slow/down ntfy endpoints never delay feedback responses
+    sendNtfyNotification(populated || created).catch((err) => {
       console.error("[Ntfy Notification Error]", err);
-    }
+    });
 
     return created;
   },

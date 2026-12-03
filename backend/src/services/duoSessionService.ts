@@ -26,23 +26,23 @@ export const DuoSessionService = {
   },
 
   async changeSong(code: string, currentSong: any, historyEntry: any) {
-    return DuoSession.updateOne(
-      { code },
-      {
-        $set: { currentSong, isPlaying: true, currentTime: 0 },
-        $push: { songHistory: historyEntry },
-        $inc: { "stats.songsPlayed": 1 },
-      }
-    );
+    const update: Record<string, unknown> = {
+      $set: { currentSong, isPlaying: true, currentTime: 0 },
+      $inc: { "stats.songsPlayed": 1 },
+    };
+    if (historyEntry) {
+      update.$push = { songHistory: { $each: [historyEntry], $slice: -100 } };
+    }
+    return DuoSession.updateOne({ code }, update);
   },
 
   async addMessage(code: string, message: any) {
     return DuoSession.updateOne(
       { code },
       {
-        $push: { messages: message },
+        $push: { messages: { $each: [message], $slice: -200 } },
         $inc: { "stats.messagesCount": 1 },
-      }
+      },
     );
   },
 

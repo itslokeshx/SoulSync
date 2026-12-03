@@ -30,7 +30,7 @@ export interface ISongFeature extends Document {
 
 const SongFeatureSchema = new Schema<ISongFeature>(
   {
-    songId: { type: String, required: true, unique: true, index: true },
+    songId: { type: String, required: true, unique: true },
     title: { type: String, required: true },
     artist: { type: String, required: true },
     artistId: { type: String, default: "" },

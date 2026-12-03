@@ -229,18 +229,25 @@ class GroqKeyManager {
     maxTokens = 1000,
     options: GroqCallOptions = {},
   ): Promise<string> {
+    const deadline = Date.now() + 45_000;
     let lastError: Error | null = null;
     const triedKeys = new Set<string>();
     let discoveryDone = false;
 
     for (let i = 0; i < this.keys.length; i++) {
+      if (Date.now() >= deadline) break;
+
       const ks = this.pickKey();
       if (!ks) break;
 
       if (triedKeys.has(ks.key)) continue;
       triedKeys.add(ks.key);
 
-      const client = new Groq({ apiKey: ks.key });
+      const client = new Groq({
+        apiKey: ks.key,
+        timeout: 15_000,
+        maxRetries: 0,
+      });
       let candidateModels = this.getCandidateModels();
       if (candidateModels.length === 0 && !discoveryDone) {
         discoveryDone = true;
@@ -248,6 +255,7 @@ class GroqKeyManager {
       }
 
       for (let mIdx = 0; mIdx < candidateModels.length; mIdx++) {
+        if (Date.now() >= deadline) break;
         const model = candidateModels[mIdx];
         try {
           let completion;
@@ -330,9 +338,15 @@ class GroqKeyManager {
             if (!discoveryDone) {
               discoveryDone = true;
               const liveModels = await this.discoverModels(client);
+              let added = 0;
               for (const lm of liveModels) {
-                if (!candidateModels.includes(lm) && !this.unavailableModels.has(lm)) {
+                if (
+                  added < 2 &&
+                  !candidateModels.includes(lm) &&
+                  !this.unavailableModels.has(lm)
+                ) {
                   candidateModels.push(lm);
+                  added++;
                 }
               }
             }

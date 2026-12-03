@@ -51,6 +51,15 @@ export default defineConfig({
           if (id.includes("/firebase/")) {
             return "vendor-firebase";
           }
+          if (id.includes("/axios/")) {
+            return "vendor-http";
+          }
+          if (id.includes("/@tanstack/")) {
+            return "vendor-query";
+          }
+          if (id.includes("/socket.io-client/") || id.includes("/engine.io-client/")) {
+            return "vendor-socket";
+          }
         },
       },
     },

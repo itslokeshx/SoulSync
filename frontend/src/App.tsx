@@ -1,4 +1,4 @@
-import { useEffect } from "react";
+import { Suspense, lazy, useEffect } from "react";
 import { Routes, Route, Navigate } from "react-router-dom";
 import { useAuth } from "./auth/AuthContext";
 import { ProtectedRoute, OnboardingGate } from "./auth/ProtectedRoute";
@@ -7,48 +7,82 @@ import { getOfflineSongs } from "./utils/offlineDB";
 import { useOfflineStore } from "./store/offlineStore";
 
 import { AppLayout } from "./components/layout/AppLayout";
-import LoginPage from "./pages/LoginPage";
-import OnboardingPage from "./pages/OnboardingPage";
-
-import { HomePage, ArtistPage, AlbumPage, LikedPage } from "./pages";
-import LibraryPage from "./pages/LibraryPage";
-import ProfilePage from "./pages/ProfilePage";
-import PlaylistPage from "./pages/PlaylistPage";
-import DownloadsPage from "./pages/DownloadsPage";
-import SoulLinkPage from "./pages/SoulLinkPage";
-import ImportPage from "./pages/ImportPage";
-import { SearchPage } from "./pages/SearchPage";
-import SongSharePage from "./pages/SongSharePage";
-import AdminPanel from "./pages/AdminPanel";
-
+import HomePage from "./pages/HomePage";
 import { PlayerProvider } from "./providers/PlayerProvider";
 import { AnalyticsTracker } from "./components/analytics/AnalyticsTracker";
-import AboutPage from "./pages/AboutPage";
+
+const LoginPage = lazy(() => import("./pages/LoginPage"));
+const OnboardingPage = lazy(() => import("./pages/OnboardingPage"));
+const ArtistPage = lazy(() =>
+  import("./pages/ArtistPage").then((m) => ({ default: m.ArtistPage })),
+);
+const AlbumPage = lazy(() =>
+  import("./pages/AlbumPage").then((m) => ({ default: m.AlbumPage })),
+);
+const LikedPage = lazy(() =>
+  import("./pages/LikedPage").then((m) => ({ default: m.LikedPage })),
+);
+const SearchPage = lazy(() =>
+  import("./pages/SearchPage").then((m) => ({ default: m.SearchPage })),
+);
+const LibraryPage = lazy(() => import("./pages/LibraryPage"));
+const ProfilePage = lazy(() => import("./pages/ProfilePage"));
+const PlaylistPage = lazy(() => import("./pages/PlaylistPage"));
+const DownloadsPage = lazy(() => import("./pages/DownloadsPage"));
+const SoulLinkPage = lazy(() => import("./pages/SoulLinkPage"));
+const ImportPage = lazy(() => import("./pages/ImportPage"));
+const SongSharePage = lazy(() => import("./pages/SongSharePage"));
+const AdminPanel = lazy(() => import("./pages/AdminPanel"));
+const AboutPage = lazy(() => import("./pages/AboutPage"));
 
 export default function App() {
   useEffect(() => {
-    getOfflineSongs().then((songs) => {
-      const store = useOfflineStore.getState();
+    let active = true;
 
-      // Merge state: Keep existing Zustand data if it exists (for fileSize, etc)
-      const hydrated = songs.map((s) => {
-        const existing = store.downloads.find(d => d.songId === s.id);
-        return {
-          songId: s.id,
-          title: s.name,
-          artist: s.artist,
-          albumArt: s.albumArt,
-          duration: s.duration,
-          filePath: existing?.filePath || s.downloadUrl?.[0]?.url || "",
-          downloadedAt: s.savedAt,
-          fileSize: existing?.fileSize || s.fileSize || 0,
-          playlistName: s.playlistName,
-          songData: existing?.songData || s,
-        };
-      });
+    const syncOfflineDownloads = async () => {
+      try {
+        const songs = await getOfflineSongs();
+        if (!active) return;
+        const store = useOfflineStore.getState();
 
-      store.updateDownloadsOrder(hydrated);
+        // Merge state: Keep existing Zustand data if it exists (for fileSize, etc)
+        const hydrated = songs.map((s) => {
+          const existing = store.downloads.find((d) => d.songId === s.id);
+          return {
+            songId: s.id,
+            title: s.name,
+            artist: s.artist,
+            albumArt: s.albumArt,
+            duration: s.duration,
+            filePath: existing?.filePath || s.downloadUrl?.[0]?.url || "",
+            downloadedAt: s.savedAt,
+            fileSize: existing?.fileSize || s.fileSize || 0,
+            playlistName: s.playlistName,
+            songData: existing?.songData || s,
+          };
+        });
+
+        store.updateDownloadsOrder(hydrated);
+      } catch (err) {
+        console.warn("[OfflineDB] Failed to sync downloads:", err);
+      }
+    };
+
+    if (useOfflineStore.persist.hasHydrated()) {
+      void syncOfflineDownloads();
+      return () => {
+        active = false;
+      };
+    }
+
+    const unsub = useOfflineStore.persist.onFinishHydration(() => {
+      void syncOfflineDownloads();
     });
+
+    return () => {
+      active = false;
+      unsub();
+    };
   }, []);
 
   return (
@@ -67,7 +101,8 @@ function AppRouter() {
   return (
     <>
       <AnalyticsTracker />
-      <Routes>
+      <Suspense fallback={null}>
+        <Routes>
       <Route path="/login" element={<LoginPage />} />
       <Route path="/onboarding" element={<OnboardingPage />} />
       <Route path="/panel-m8u3p9" element={<AdminPanel />} />
@@ -114,6 +149,7 @@ function AppRouter() {
         <Route path="*" element={<Navigate to="/" replace />} />
       </Route>
     </Routes>
+      </Suspense>
   </>
   );
 }

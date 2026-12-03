@@ -23,21 +23,71 @@ interface RoomData {
   lastSongChangeSongId?: string;
 }
 
+const MAX_ROOM_MESSAGES = 200;
+const MAX_ROOM_SONG_HISTORY = 100;
+const MAX_QUEUE_LENGTH = 200;
+const IDLE_ROOM_TTL_MS = 2 * 60 * 60 * 1000;
+const DISCONNECTED_ROOM_TTL_MS = 10 * 60 * 1000;
+
+function isPlainObject(val: unknown): val is Record<string, unknown> {
+  return typeof val === "object" && val !== null && !Array.isArray(val);
+}
+
+function asValidRoomCode(val: unknown): string | null {
+  if (typeof val !== "string") return null;
+  const trimmed = val.trim().toUpperCase();
+  return /^[A-Z0-9]{4,12}$/.test(trimmed) ? trimmed : null;
+}
+
+function asFiniteTime(val: unknown): number | null {
+  return typeof val === "number" && Number.isFinite(val) && val >= 0
+    ? val
+    : null;
+}
+
+function wrapSocketHandler<T extends unknown[]>(
+  socket: Socket,
+  event: string,
+  handler: (...args: T) => unknown,
+): (...args: T) => void {
+  return (...args: T) => {
+    try {
+      const result = handler(...args);
+      if (result && typeof (result as Promise<unknown>).catch === "function") {
+        (result as Promise<unknown>).catch((err) => {
+          console.error(`[Duo] Unhandled async error in ${event} (${socket.id}):`, err);
+        });
+      }
+    } catch (err) {
+      console.error(`[Duo] Sync error in ${event} (${socket.id}):`, err);
+    }
+  };
+}
+
 const rooms = new Map<string, RoomData>();
 
-// Clean up stale rooms every 30 minutes (rooms inactive for 2+ hours)
-setInterval(
+// Clean up stale rooms periodically (inactive >2h, or both peers disconnected >10m)
+const roomCleanupTimer = setInterval(
   () => {
     const now = Date.now();
     for (const [code, room] of rooms) {
-      if (now - room.lastActivity > 2 * 60 * 60 * 1000) {
+      const bothDisconnected = !room.host.connected && !room.guest.connected;
+      const stale =
+        now - room.lastActivity >
+        (bothDisconnected ? DISCONNECTED_ROOM_TTL_MS : IDLE_ROOM_TTL_MS);
+      if (stale) {
         rooms.delete(code);
         debugLog(`[Duo] Cleaned up stale room ${code}`);
       }
     }
   },
-  30 * 60 * 1000,
+  10 * 60 * 1000,
 );
+if (roomCleanupTimer.unref) roomCleanupTimer.unref();
+
+export function stopRoomCleanup(): void {
+  clearInterval(roomCleanupTimer);
+}
 
 /** Find which room code a socket belongs to */
 function findSocketRoom(socketId: string): string | null {
@@ -68,30 +118,52 @@ export function setupRoomHandlers(io: Server, socket: Socket): void {
   // Frontend sends: { code, name, role }
   socket.on(
     "duo:join",
-    async ({
-      code,
-      name,
-      role,
-    }: {
-      code: string;
-      name: string;
-      role: "host" | "guest";
-    }) => {
+    wrapSocketHandler(socket, "duo:join", async (payload: unknown) => {
+      if (!isPlainObject(payload)) return;
+      const roomCode = asValidRoomCode(payload.code);
+      const rawName = typeof payload.name === "string" ? payload.name.trim().slice(0, 60) : "";
+      const role = payload.role === "host" || payload.role === "guest" ? payload.role : null;
+
       debugLog(
         `\n[Duo] ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n` +
-          `[Duo] 🚪 duo:join → code=${code} | name="${name}" | role=${role}\n` +
+          `[Duo] 🚪 duo:join → code=${roomCode} | name="${rawName}" | role=${role}\n` +
           `[Duo]    socket=${socket.id}`,
       );
-      if (!code || !name) {
-        console.warn(`[Duo] duo:join rejected: missing code or name`);
+      if (!roomCode || !rawName || !role) {
+        console.warn(`[Duo] duo:join rejected: invalid payload`);
         return;
       }
-      const roomCode = code.toUpperCase();
+      const name = rawName;
 
-      // Leave any previous rooms this socket was in
-      const prevRoom = findSocketRoom(socket.id);
-      if (prevRoom && prevRoom !== roomCode) {
-        socket.leave(prevRoom);
+      // Cleanly detach socket from any previous room before joining another
+      const prevRoomCode = findSocketRoom(socket.id);
+      if (prevRoomCode && prevRoomCode !== roomCode) {
+        socket.leave(prevRoomCode);
+        const prevRoom = rooms.get(prevRoomCode);
+        if (prevRoom) {
+          const updates: Record<string, unknown> = {};
+          if (prevRoom.host.socketId === socket.id) {
+            prevRoom.host.connected = false;
+            prevRoom.host.socketId = "";
+            updates["host.connected"] = false;
+            updates["host.socketId"] = null;
+            if (prevRoom.guest.socketId) {
+              io.to(prevRoom.guest.socketId).emit("duo:partner-disconnected", {
+                name: prevRoom.host.name,
+              });
+            }
+          }
+          if (prevRoom.guest.socketId === socket.id) {
+            prevRoom.guest.connected = false;
+            prevRoom.guest.socketId = null;
+            updates["guest.connected"] = false;
+            updates["guest.socketId"] = null;
+            io.to(prevRoom.host.socketId).emit("duo:partner-disconnected", {
+              name: prevRoom.guest.name,
+            });
+          }
+          DuoSessionService.updateSession(prevRoomCode, { $set: updates }).catch(() => {});
+        }
       }
 
       socket.join(roomCode);
@@ -255,11 +327,16 @@ export function setupRoomHandlers(io: Server, socket: Socket): void {
       }
 
       logRoomState(`After ${role} join`, roomCode, room);
-    },
+    }),
   );
 
   // ── Sync play ───────────────────────────────────────────────────────
-  socket.on("duo:sync-play", async ({ currentTime, songId }: any) => {
+  socket.on("duo:sync-play", wrapSocketHandler(socket, "duo:sync-play", async (payload: unknown) => {
+    if (!isPlainObject(payload)) return;
+    const currentTime = asFiniteTime(payload.currentTime);
+    if (currentTime === null) return;
+    const songId = typeof payload.songId === "string" ? payload.songId.slice(0, 64) : undefined;
+
     const code = findSocketRoom(socket.id);
     if (!code) return;
     const room = rooms.get(code);
@@ -269,7 +346,7 @@ export function setupRoomHandlers(io: Server, socket: Socket): void {
       room.lastActivity = Date.now();
     }
     debugLog(
-      `[Duo] ▶️  sync-play → room ${code} | time=${currentTime?.toFixed(1)}s | song=${songId}`,
+      `[Duo] ▶️  sync-play → room ${code} | time=${currentTime.toFixed(1)}s | song=${songId}`,
     );
     socket.to(code).emit("duo:receive-play", { currentTime, songId });
 
@@ -278,10 +355,14 @@ export function setupRoomHandlers(io: Server, socket: Socket): void {
     } catch (err) {
       console.error("[Duo] DB error on sync-play:", err);
     }
-  });
+  }));
 
   // ── Sync pause ──────────────────────────────────────────────────────
-  socket.on("duo:sync-pause", async ({ currentTime }: any) => {
+  socket.on("duo:sync-pause", wrapSocketHandler(socket, "duo:sync-pause", async (payload: unknown) => {
+    if (!isPlainObject(payload)) return;
+    const currentTime = asFiniteTime(payload.currentTime);
+    if (currentTime === null) return;
+
     const code = findSocketRoom(socket.id);
     if (!code) return;
     const room = rooms.get(code);
@@ -291,7 +372,7 @@ export function setupRoomHandlers(io: Server, socket: Socket): void {
       room.lastActivity = Date.now();
     }
     debugLog(
-      `[Duo] ⏸️  sync-pause → room ${code} | time=${currentTime?.toFixed(1)}s`,
+      `[Duo] ⏸️  sync-pause → room ${code} | time=${currentTime.toFixed(1)}s`,
     );
     socket.to(code).emit("duo:receive-pause", { currentTime });
 
@@ -300,10 +381,14 @@ export function setupRoomHandlers(io: Server, socket: Socket): void {
     } catch (err) {
       console.error("[Duo] DB error on sync-pause:", err);
     }
-  });
+  }));
 
   // ── Sync seek ───────────────────────────────────────────────────────
-  socket.on("duo:sync-seek", async ({ currentTime }: any) => {
+  socket.on("duo:sync-seek", wrapSocketHandler(socket, "duo:sync-seek", async (payload: unknown) => {
+    if (!isPlainObject(payload)) return;
+    const currentTime = asFiniteTime(payload.currentTime);
+    if (currentTime === null) return;
+
     const code = findSocketRoom(socket.id);
     if (!code) return;
     const room = rooms.get(code);
@@ -312,7 +397,7 @@ export function setupRoomHandlers(io: Server, socket: Socket): void {
       room.lastActivity = Date.now();
     }
     debugLog(
-      `[Duo] ⏩ sync-seek → room ${code} | time=${currentTime?.toFixed(1)}s`,
+      `[Duo] ⏩ sync-seek → room ${code} | time=${currentTime.toFixed(1)}s`,
     );
     socket.to(code).emit("duo:receive-seek", { currentTime });
 
@@ -321,14 +406,24 @@ export function setupRoomHandlers(io: Server, socket: Socket): void {
     } catch (err) {
       console.error("[Duo] DB error on sync-seek:", err);
     }
-  });
+  }));
 
   // ── Sync song change ───────────────────────────────────────────────
-  socket.on("duo:sync-song-change", async ({ song, queue, queueIndex }: any) => {
+  socket.on("duo:sync-song-change", wrapSocketHandler(socket, "duo:sync-song-change", async (payload: unknown) => {
+    if (!isPlainObject(payload) || !isPlainObject(payload.song) || !payload.song.id) return;
+    const song = payload.song;
+    const queue = Array.isArray(payload.queue)
+      ? payload.queue.slice(0, MAX_QUEUE_LENGTH)
+      : [song];
+    const rawIdx = typeof payload.queueIndex === "number" && Number.isFinite(payload.queueIndex)
+      ? Math.floor(payload.queueIndex)
+      : 0;
+    const queueIndex = Math.max(0, Math.min(rawIdx, Math.max(queue.length - 1, 0)));
+
     const code = findSocketRoom(socket.id);
     if (!code) return;
     const room = rooms.get(code);
-    if (!room || !song || !song.id) return;
+    if (!room) return;
 
     const now = Date.now();
     const LOCK_WINDOW_MS = 3000;
@@ -340,8 +435,12 @@ export function setupRoomHandlers(io: Server, socket: Socket): void {
       return;
     }
 
-    if (room.currentSong) {
-      room.songHistory.push(room.currentSong);
+    const previousSong = room.currentSong || null;
+    if (previousSong) {
+      room.songHistory.push(previousSong);
+      if (room.songHistory.length > MAX_ROOM_SONG_HISTORY) {
+        room.songHistory.splice(0, room.songHistory.length - MAX_ROOM_SONG_HISTORY);
+      }
     }
     room.currentSong = song;
     room.lastSongChangeAt = now;
@@ -350,24 +449,24 @@ export function setupRoomHandlers(io: Server, socket: Socket): void {
     room.lastActivity = now;
 
     debugLog(
-      `[Duo] 🎵 sync-song-change accepted → room ${code} | "${song?.name || "??"}" | queue=${queue?.length || 0}`,
+      `[Duo] 🎵 sync-song-change accepted → room ${code} | "${String((song as any)?.name || "??")}" | queue=${queue.length}`,
     );
 
     io.to(code).emit("duo:receive-song-change", { song, queue, queueIndex });
 
     try {
-      const historyEntry =
-        room.songHistory.length > 0
-          ? room.songHistory[room.songHistory.length - 1]
-          : null;
-      await DuoSessionService.changeSong(code, song, historyEntry);
+      await DuoSessionService.changeSong(code, song, previousSong);
     } catch (err) {
       console.error("[Duo] DB error on sync-song-change:", err);
     }
-  });
+  }));
 
   // ── Messages ────────────────────────────────────────────────────────
-  socket.on("duo:message", async ({ text }: { text: string }) => {
+  socket.on("duo:message", wrapSocketHandler(socket, "duo:message", async (payload: unknown) => {
+    if (!isPlainObject(payload) || typeof payload.text !== "string") return;
+    const text = payload.text.trim().slice(0, 1000);
+    if (!text) return;
+
     const code = findSocketRoom(socket.id);
     if (!code) return;
     const room = rooms.get(code);
@@ -379,6 +478,9 @@ export function setupRoomHandlers(io: Server, socket: Socket): void {
 
     const msg = { text, from: fromRole, fromName, at: Date.now() };
     room.messages.push(msg);
+    if (room.messages.length > MAX_ROOM_MESSAGES) {
+      room.messages.splice(0, room.messages.length - MAX_ROOM_MESSAGES);
+    }
     room.stats.messagesCount++;
     room.lastActivity = Date.now();
 
@@ -397,10 +499,14 @@ export function setupRoomHandlers(io: Server, socket: Socket): void {
     } catch (err) {
       console.error("[Duo] DB error on message:", err);
     }
-  });
+  }));
 
   // ── Reactions ───────────────────────────────────────────────────────
-  socket.on("duo:reaction", async ({ emoji }: { emoji: string }) => {
+  socket.on("duo:reaction", wrapSocketHandler(socket, "duo:reaction", async (payload: unknown) => {
+    if (!isPlainObject(payload) || typeof payload.emoji !== "string") return;
+    const emoji = payload.emoji.trim().slice(0, 16);
+    if (!emoji) return;
+
     const code = findSocketRoom(socket.id);
     if (!code) return;
     const room = rooms.get(code);
@@ -418,9 +524,8 @@ export function setupRoomHandlers(io: Server, socket: Socket): void {
       await DuoSessionService.updateSession(code, {
         $push: {
           reactions: {
-            emoji,
-            from: fromName,
-            at: new Date(),
+            $each: [{ emoji, from: fromName, at: new Date() }],
+            $slice: -200,
           },
         },
         $inc: { "stats.reactionsCount": 1 },
@@ -428,35 +533,41 @@ export function setupRoomHandlers(io: Server, socket: Socket): void {
     } catch (err) {
       console.error("[Duo] DB error on reaction:", err);
     }
-  });
+  }));
 
   // ── Request room state (polling fallback) ────────────────────────────
-  socket.on("duo:request-state", (data: { code?: string } | undefined) => {
-    const code = data?.code?.toUpperCase() || findSocketRoom(socket.id);
-    if (!code) return;
-    const room = rooms.get(code);
+  socket.on("duo:request-state", wrapSocketHandler(socket, "duo:request-state", (payload: unknown) => {
+    const memberRoom = findSocketRoom(socket.id);
+    if (!memberRoom) return;
+    const requestedCode = isPlainObject(payload) ? asValidRoomCode(payload.code) : null;
+    if (requestedCode && requestedCode !== memberRoom) return;
+
+    const room = rooms.get(memberRoom);
     if (room) {
       room.lastActivity = Date.now();
       debugLog(
-        `[Duo] 🔍 request-state → room ${code} | host: ${room.host.name}(${room.host.connected ? "🟢" : "🔴"}) guest: ${room.guest.name || "—"}(${room.guest.connected ? "🟢" : "🔴"})`,
+        `[Duo] 🔍 request-state → room ${memberRoom} | host: ${room.host.name}(${room.host.connected ? "🟢" : "🔴"}) guest: ${room.guest.name || "—"}(${room.guest.connected ? "🟢" : "🔴"})`,
       );
       socket.emit("duo:session-state", { room });
     } else {
-      console.warn(`[Duo] ⚠️  request-state → room ${code} not found`);
+      console.warn(`[Duo] ⚠️  request-state → room ${memberRoom} not found`);
     }
-  });
+  }));
 
   // ── Heartbeat ───────────────────────────────────────────────────────
-  socket.on("duo:heartbeat", (data: { code?: string } | undefined) => {
-    const code = data?.code?.toUpperCase() || findSocketRoom(socket.id);
-    if (!code) return;
-    const room = rooms.get(code);
+  socket.on("duo:heartbeat", wrapSocketHandler(socket, "duo:heartbeat", (payload: unknown) => {
+    const memberRoom = findSocketRoom(socket.id);
+    if (!memberRoom) return;
+    const requestedCode = isPlainObject(payload) ? asValidRoomCode(payload.code) : null;
+    if (requestedCode && requestedCode !== memberRoom) return;
+
+    const room = rooms.get(memberRoom);
     if (room) room.lastActivity = Date.now();
-    socket.to(code).emit("duo:partner-active", { lastSeen: Date.now() });
-  });
+    socket.to(memberRoom).emit("duo:partner-active", { lastSeen: Date.now() });
+  }));
 
   // ── End session ─────────────────────────────────────────────────────
-  socket.on("duo:end-session", async () => {
+  socket.on("duo:end-session", wrapSocketHandler(socket, "duo:end-session", async () => {
     const code = findSocketRoom(socket.id);
     if (!code) return;
     const room = rooms.get(code);
@@ -492,9 +603,10 @@ export function setupRoomHandlers(io: Server, socket: Socket): void {
         console.error("[Duo] DB error on end-session:", err);
       }
 
+      io.in(code).socketsLeave(code);
       rooms.delete(code);
     }
-  });
+  }));
 
   // ── Handle disconnect ──────────────────────────────────────────────
   socket.on("disconnect", async () => {

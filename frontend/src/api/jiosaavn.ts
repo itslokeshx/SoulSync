@@ -1,52 +1,51 @@
-import axios from "axios";
 import { Song, Album, Artist } from "../types/song";
-import { BACKEND_URL } from "./backend";
+import { api } from "./backend";
 
-// Route all catalog calls through our backend proxy so external mirror outages
-// never break browser clients.
-const client = axios.create({
-  baseURL: `${BACKEND_URL}/api/search`,
-  timeout: 10000,
-  withCredentials: true,
-});
+const SEARCH_TIMEOUT = 10000;
 
 export async function searchSongs(
   query: string,
-  limit = 20,
-  page = 1,
+  _limit = 20,
+  _page = 1,
   signal?: AbortSignal,
 ): Promise<{ results: Song[]; total: number }> {
   // Use the smart endpoint for best results
-  const { data } = await client.get("/smart", {
+  const { data } = await api.get("/api/search/smart", {
     params: { q: query },
     signal,
+    timeout: SEARCH_TIMEOUT,
   });
   return { results: data?.songs || [], total: data?.total || 0 };
 }
 
 export async function searchAlbums(
   query: string,
-  limit = 10,
+  _limit = 10,
 ): Promise<Album[]> {
-  const { data } = await client.get("/smart", {
+  const { data } = await api.get("/api/search/smart", {
     params: { q: query },
+    timeout: SEARCH_TIMEOUT,
   });
   return data?.albums || [];
 }
 
 export async function searchArtists(
   query: string,
-  limit = 10,
+  _limit = 10,
 ): Promise<Artist[]> {
-  const { data } = await client.get("/smart", {
+  const { data } = await api.get("/api/search/smart", {
     params: { q: query },
+    timeout: SEARCH_TIMEOUT,
   });
   return data?.artists || [];
 }
 
 export const getSongById = async (id: string): Promise<Song | null> => {
   try {
-    const { data } = await client.get("/song", { params: { id } });
+    const { data } = await api.get("/api/search/song", {
+      params: { id },
+      timeout: SEARCH_TIMEOUT,
+    });
     return data || null;
   } catch (error) {
     console.error("Error fetching song by ID:", error);
@@ -55,12 +54,18 @@ export const getSongById = async (id: string): Promise<Song | null> => {
 };
 
 export async function getAlbum(albumId: string): Promise<Album | null> {
-  const { data } = await client.get("/album", { params: { id: albumId } });
+  const { data } = await api.get("/api/search/album", {
+    params: { id: albumId },
+    timeout: SEARCH_TIMEOUT,
+  });
   return data || null;
 }
 
 export async function getArtist(artistId: string): Promise<Artist | null> {
-  const { data } = await client.get("/artist", { params: { id: artistId } });
+  const { data } = await api.get("/api/search/artist", {
+    params: { id: artistId },
+    timeout: SEARCH_TIMEOUT,
+  });
   return data || null;
 }
 
@@ -68,8 +73,9 @@ export async function getArtistSongs(
   artistId: string,
   page = 1,
 ): Promise<Song[]> {
-  const { data } = await client.get("/artist/songs", {
+  const { data } = await api.get("/api/search/artist/songs", {
     params: { id: artistId, page },
+    timeout: SEARCH_TIMEOUT,
   });
   return data || [];
 }
@@ -79,8 +85,9 @@ export async function getSuggestions(
   limit = 10,
 ): Promise<Song[]> {
   try {
-    const { data } = await client.get("/related", {
+    const { data } = await api.get("/api/search/related", {
       params: { songId, limit },
+      timeout: SEARCH_TIMEOUT,
     });
     return data?.songs || [];
   } catch {
@@ -89,7 +96,9 @@ export async function getSuggestions(
 }
 
 export async function getTopSearch(): Promise<unknown[]> {
-  const { data } = await client.get("/suggestions");
+  const { data } = await api.get("/api/search/suggestions", {
+    timeout: SEARCH_TIMEOUT,
+  });
   return data?.suggestions || [];
 }
 
@@ -98,7 +107,10 @@ export async function searchAll(query: string): Promise<{
   albums?: { results: Album[] };
   artists?: { results: Artist[] };
 }> {
-  const { data } = await client.get("/smart", { params: { q: query } });
+  const { data } = await api.get("/api/search/smart", {
+    params: { q: query },
+    timeout: SEARCH_TIMEOUT,
+  });
   return {
     songs: { results: data?.songs || [] },
     albums: { results: data?.albums || [] },

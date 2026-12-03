@@ -35,15 +35,15 @@ export interface IDuoSession extends Document {
 
 const DuoSessionSchema = new Schema<IDuoSession>(
   {
-    code: { type: String, required: true, unique: true, index: true },
+    code: { type: String, required: true, unique: true },
     host: {
-      userId: { type: Schema.Types.ObjectId, ref: "User" },
+      userId: { type: String, default: null },
       name: String,
       socketId: { type: String, default: null },
       connected: { type: Boolean, default: false },
     },
     guest: {
-      userId: { type: Schema.Types.ObjectId, default: null },
+      userId: { type: String, default: null },
       name: { type: String, default: null },
       socketId: { type: String, default: null },
       connected: { type: Boolean, default: false },

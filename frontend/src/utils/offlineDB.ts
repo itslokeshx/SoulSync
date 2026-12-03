@@ -39,19 +39,23 @@ export async function updateOfflineSongOrder(songIds: string[]): Promise<void> {
   const db = await openDB();
   const tx = db.transaction(STORE_SONGS, "readwrite");
   const store = tx.objectStore(STORE_SONGS);
-  for (let i = 0; i < songIds.length; i++) {
-    const song = await new Promise<OfflineSong>((res) => {
-      const getReq = store.get(songIds[i]);
-      getReq.onsuccess = () => res(getReq.result);
-    });
-    if (song) {
-      song.order = i;
-      store.put(song);
-    }
-  }
+
   return new Promise((res, rej) => {
     tx.oncomplete = () => res();
     tx.onerror = () => rej(tx.error);
+
+    for (let i = 0; i < songIds.length; i++) {
+      const idx = i;
+      const getReq = store.get(songIds[idx]);
+      getReq.onsuccess = () => {
+        const song = getReq.result as OfflineSong | undefined;
+        if (song) {
+          song.order = idx;
+          store.put(song);
+        }
+      };
+      getReq.onerror = () => rej(getReq.error);
+    }
   });
 }
 
@@ -95,15 +99,9 @@ export async function getOfflineBlob(id: string): Promise<Blob | null> {
 
 export async function removeOfflineSong(id: string): Promise<void> {
   const db = await openDB();
-  const native = isNative();
-  const tx = db.transaction(
-    native ? [STORE_SONGS] : [STORE_SONGS, STORE_BLOBS],
-    "readwrite",
-  );
+  const tx = db.transaction([STORE_SONGS, STORE_BLOBS], "readwrite");
   tx.objectStore(STORE_SONGS).delete(id);
-  if (!native) {
-    tx.objectStore(STORE_BLOBS).delete(id);
-  }
+  tx.objectStore(STORE_BLOBS).delete(id);
   return new Promise((res, rej) => {
     tx.oncomplete = () => res();
     tx.onerror = () => rej(tx.error);

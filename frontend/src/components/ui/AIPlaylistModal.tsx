@@ -58,13 +58,13 @@ export function AIPlaylistModal() {
     percent: 0,
   });
   const [streamedSongs, setStreamedSongs] = useState<any[]>([]);
-  const esRef = useRef<EventSource | null>(null);
+  const abortRef = useRef<AbortController | null>(null);
 
-  // Reset when closed
+  // Reset and abort active SSE requests when closed or unmounted
   useEffect(() => {
     if (!aiPlaylistOpen) {
-      esRef.current?.close();
-      esRef.current = null;
+      abortRef.current?.abort();
+      abortRef.current = null;
       setResults(null);
       setMood("");
       setSongList("");
@@ -76,6 +76,13 @@ export function AIPlaylistModal() {
       setStreamedSongs([]);
     }
   }, [aiPlaylistOpen]);
+
+  useEffect(() => {
+    return () => {
+      abortRef.current?.abort();
+      abortRef.current = null;
+    };
+  }, []);
 
   const allSongs: any[] = [];
   const seenIds = new Set<string>();
@@ -106,8 +113,18 @@ export function AIPlaylistModal() {
             .filter(Boolean)
         : undefined;
 
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+    let idleTimer: ReturnType<typeof setTimeout> | null = null;
+    const resetIdleTimer = () => {
+      if (idleTimer) clearTimeout(idleTimer);
+      idleTimer = setTimeout(() => controller.abort(), 45000);
+    };
+
     try {
       const token = api.getNativeToken();
+      resetIdleTimer();
       const response = await fetch(`${BACKEND_URL}/api/ai/build-playlist`, {
         method: "POST",
         headers: {
@@ -116,6 +133,7 @@ export function AIPlaylistModal() {
           ...(token ? { Authorization: `Bearer ${token}` } : {}),
         },
         credentials: "include",
+        signal: controller.signal,
         body: JSON.stringify({
           songs,
           mood: mode === "mood" ? mood.trim() : undefined,
@@ -134,66 +152,78 @@ export function AIPlaylistModal() {
       let buffer = "";
       let currentEvent = "";
 
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        buffer += decoder.decode(value, { stream: true });
+      try {
+        while (true) {
+          resetIdleTimer();
+          const { done, value } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
 
-        const lines = buffer.split("\n");
-        buffer = lines.pop() ?? "";
+          const lines = buffer.split("\n");
+          buffer = lines.pop() ?? "";
 
-        for (const line of lines) {
-          const trimmed = line.trimEnd();
-          if (trimmed.startsWith("event: ")) {
-            currentEvent = trimmed.slice(7).trim();
-          } else if (trimmed.startsWith("data: ")) {
-            const rawPayload = trimmed.slice(6);
-            let data: any;
-            try {
-              data = JSON.parse(rawPayload);
-            } catch {
-              if (currentEvent === "error") {
-                throw new Error(rawPayload || "AI error");
+          for (const line of lines) {
+            const trimmed = line.trimEnd();
+            if (trimmed.startsWith("event: ")) {
+              currentEvent = trimmed.slice(7).trim();
+            } else if (trimmed.startsWith("data: ")) {
+              const rawPayload = trimmed.slice(6);
+              let data: any;
+              try {
+                data = JSON.parse(rawPayload);
+              } catch {
+                if (currentEvent === "error") {
+                  throw new Error(rawPayload || "AI error");
+                }
+                currentEvent = "";
+                continue;
+              }
+
+              if (currentEvent === "progress") {
+                setStreamProgress({
+                  message: data.message ?? "",
+                  percent: data.percent ?? 0,
+                });
+              } else if (currentEvent === "song" && data.song) {
+                setStreamedSongs((prev) => {
+                  if (prev.find((s) => s.id === data.song.id)) return prev;
+                  return [...prev, data.song];
+                });
+              } else if (currentEvent === "done") {
+                setResults(data);
+                setPlaylistName(data.playlistName || "AI Mix");
+                const ids = new Set<string>(
+                  [...(data.matched || []), ...(data.partial || [])]
+                    .map((m: any) => m.song?.id)
+                    .filter(Boolean),
+                );
+                setSelected(ids);
+                setGenerating(false);
+                return;
+              } else if (currentEvent === "error") {
+                throw new Error(data.message || data.error || "AI error");
               }
               currentEvent = "";
-              continue;
+            } else if (trimmed === "") {
+              // blank line = SSE event boundary; currentEvent is reset after data
             }
-
-            if (currentEvent === "progress") {
-              setStreamProgress({
-                message: data.message ?? "",
-                percent: data.percent ?? 0,
-              });
-            } else if (currentEvent === "song" && data.song) {
-              setStreamedSongs((prev) => {
-                if (prev.find((s) => s.id === data.song.id)) return prev;
-                return [...prev, data.song];
-              });
-            } else if (currentEvent === "done") {
-              setResults(data);
-              setPlaylistName(data.playlistName || "AI Mix");
-              const ids = new Set<string>(
-                [...(data.matched || []), ...(data.partial || [])]
-                  .map((m: any) => m.song?.id)
-                  .filter(Boolean),
-              );
-              setSelected(ids);
-              setGenerating(false);
-              return;
-            } else if (currentEvent === "error") {
-              throw new Error(data.message || data.error || "AI error");
-            }
-            currentEvent = "";
-          } else if (trimmed === "") {
-            // blank line = SSE event boundary; currentEvent is reset after data
           }
         }
+      } finally {
+        reader.cancel().catch(() => {});
       }
       throw new Error("AI stream ended unexpectedly. Please try again.");
     } catch (err: any) {
+      if (err?.name === "AbortError") {
+        return;
+      }
       const msg = err?.message || "AI generation failed. Please try again.";
       toast.error(msg);
     } finally {
+      if (idleTimer) clearTimeout(idleTimer);
+      if (abortRef.current === controller) {
+        abortRef.current = null;
+      }
       setGenerating(false);
     }
   };

@@ -29,16 +29,20 @@ router.post(
     "/",
     rateLimiter(20, 60000),
     async (req: Request, res: Response): Promise<void> => {
-        const { input } = req.body;
-
-        if (!input?.trim()) {
-            res.status(400).json({ error: "No input provided" });
-            return;
-        }
-
-        const detected = detectPlatform(input);
+        let detectedPlatform = "text";
 
         try {
+            const rawInput = req.body?.input;
+            const input = typeof rawInput === "string" ? rawInput.trim() : "";
+
+            if (!input) {
+                res.status(400).json({ error: "No input provided" });
+                return;
+            }
+
+            const detected = detectPlatform(input);
+            detectedPlatform = detected.platform;
+
             let result: ImportResult;
 
             switch (detected.platform) {
@@ -85,11 +89,11 @@ router.post(
                 detectedPlatform: detected.platform,
             });
         } catch (err: any) {
-            console.error(`[Import] ${detected.platform} error:`, err.message);
+            console.error(`[Import] ${detectedPlatform} error:`, err.message);
             res.status(422).json({
                 error: err.message || "Import failed",
-                platform: detected.platform,
-                suggestion: getSuggestion(detected.platform, err.message || ""),
+                platform: detectedPlatform,
+                suggestion: getSuggestion(detectedPlatform, err.message || ""),
             });
         }
     },

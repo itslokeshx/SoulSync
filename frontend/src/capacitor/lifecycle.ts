@@ -27,25 +27,34 @@ export function registerPlayerGetters(
  * (updateMediaMetadata / clearMediaMetadata), so this just ensures
  * the notification is refreshed on app state changes.
  */
+let _bgInitialized = false;
+
 export async function initBackgroundAudio() {
-  if (!isNative()) return;
+  if (!isNative() || _bgInitialized) return;
+  _bgInitialized = true;
 
-  const { App } = await import("@capacitor/app");
+  try {
+    const { App } = await import("@capacitor/app");
 
-  App.addListener("appStateChange", async ({ isActive }) => {
-    const song = _currentSongGetter?.();
-    const playing = _isPlayingGetter?.() ?? false;
+    await App.addListener("appStateChange", async ({ isActive }) => {
+      const song = _currentSongGetter?.();
+      const playing = _isPlayingGetter?.() ?? false;
 
-    if (!isActive && song && playing) {
-      // App went to background — the foreground service notification
-      // is already running from musicControls.updateMediaMetadata().
-      // Nothing extra needed; the service keeps music alive.
-    } else if (isActive && !playing && !song) {
-      // App came back and nothing is playing — dismiss notification
-      try {
-        const { clearMediaMetadata } = await import("./musicControls");
-        clearMediaMetadata();
-      } catch {}
-    }
-  });
+      if (isActive && song) {
+        // Reconcile native foreground resume state with the DOM audio element
+        const audio = document.querySelector("audio") as HTMLAudioElement | null;
+        if (audio && playing && audio.paused && audio.src) {
+          audio.play().catch(() => {});
+        }
+      } else if (isActive && !playing && !song) {
+        // App came back and nothing is playing — dismiss notification
+        try {
+          const { clearMediaMetadata } = await import("./musicControls");
+          clearMediaMetadata();
+        } catch {}
+      }
+    });
+  } catch {
+    _bgInitialized = false;
+  }
 }

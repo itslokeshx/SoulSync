@@ -47,7 +47,22 @@ export function useDuo({
   isRemoteSongChangeRef,
 }: UseDuoOpts) {
   const heartbeatRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const pollIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const hasConnectedOnceRef = useRef(false);
+
+  const clearPollInterval = useCallback(() => {
+    if (pollIntervalRef.current) {
+      clearInterval(pollIntervalRef.current);
+      pollIntervalRef.current = null;
+    }
+  }, []);
+
+  const clearHeartbeat = useCallback(() => {
+    if (heartbeatRef.current) {
+      clearInterval(heartbeatRef.current);
+      heartbeatRef.current = null;
+    }
+  }, []);
   const isCreatingRef = useRef(false);
   const isJoiningRef = useRef(false);
   const store = useDuoStore;
@@ -76,18 +91,19 @@ export function useDuo({
           myName: hostName,
         });
 
-        // Start socket connection in background — don't block.
-        // The onConnect handler emits duo:join when connected.
+        // Start socket connection in background; handleEvent("connect") emits duo:join.
         console.log("[Duo] Starting socket connection for host…");
+        const wasAlreadyConnected = Boolean(getSocket()?.connected);
         waitForConnection()
           .then((sock) => {
             console.log("[Duo] Socket connected for host, id:", sock.id);
-            // Emit duo:join directly as safety net
-            sock.emit("duo:join", {
-              code: data.code,
-              name: hostName,
-              role: "host",
-            });
+            if (wasAlreadyConnected) {
+              sock.emit("duo:join", {
+                code: data.code,
+                name: hostName,
+                role: "host",
+              });
+            }
             // Sync current song to room so guest gets it on join
             const cs = currentSongRef?.current;
             if (cs) {
@@ -115,16 +131,17 @@ export function useDuo({
         addToast(`SoulLink room created! Code: ${data.code}`, "success", 5000);
 
         // Safety-net: poll room state a few times to catch missed partner-join events
+        clearPollInterval();
         let pollCount = 0;
-        const pollInterval = setInterval(() => {
+        pollIntervalRef.current = setInterval(() => {
           pollCount++;
           const s = store.getState();
           if (s.partnerConnected || !s.active || pollCount >= 10) {
-            clearInterval(pollInterval);
+            clearPollInterval();
             return;
           }
           const pollSocket = getSocket();
-          if (pollSocket.connected) {
+          if (pollSocket?.connected) {
             console.log(`[Duo] Polling room state (attempt ${pollCount})…`);
             pollSocket.emit("duo:request-state", { code: data.code });
           } else {
@@ -185,18 +202,19 @@ export function useDuo({
           store.getState().partnerJoined({ name: hostName });
         }
 
-        // Start socket connection in background — don't block.
-        // The onConnect handler emits duo:join when connected.
+        // Start socket connection in background; handleEvent("connect") emits duo:join.
         console.log("[Duo] Starting socket connection for guest…");
+        const wasAlreadyConnected = Boolean(getSocket()?.connected);
         waitForConnection()
           .then((sock) => {
             console.log("[Duo] Socket connected for guest, id:", sock.id);
-            // Emit duo:join directly as safety net
-            sock.emit("duo:join", {
-              code: code.toUpperCase(),
-              name: guestName,
-              role: "guest",
-            });
+            if (wasAlreadyConnected) {
+              sock.emit("duo:join", {
+                code: code.toUpperCase(),
+                name: guestName,
+                role: "guest",
+              });
+            }
           })
           .catch((err) => {
             console.warn(
@@ -239,11 +257,9 @@ export function useDuo({
     (event: string, data: Record<string, any>) => {
       if (!store.getState().active) return;
       const sock = getSocket();
-      if (sock.connected) {
+      if (sock?.connected) {
         sock.emit(event, data);
       } else {
-        // Socket is connecting — wait for it, then emit after a brief
-        // delay to ensure duo:join has been processed by the server first.
         waitForConnection()
           .then((s) => {
             return new Promise<Socket>((resolve) =>
@@ -251,7 +267,6 @@ export function useDuo({
             );
           })
           .then((s) => {
-            // Re-check session is still active (user may have ended it)
             if (store.getState().active) {
               s.emit(event, data);
             }
@@ -293,29 +308,35 @@ export function useDuo({
   );
 
   // ═══ MESSAGES ═════════════════════════════════════════════════════
-  const sendMessage = useCallback((text: string) => {
-    if (!store.getState().active) return;
-    const msg = {
-      text,
-      from: store.getState().role!,
-      fromName: store.getState().myName,
-      at: Date.now(),
-    };
-    store.getState().addMessage(msg);
-    getSocket().emit("duo:message", { text });
-  }, []);
+  const sendMessage = useCallback(
+    (text: string) => {
+      if (!store.getState().active) return;
+      const msg = {
+        text,
+        from: store.getState().role!,
+        fromName: store.getState().myName,
+        at: Date.now(),
+      };
+      store.getState().addMessage(msg);
+      emitWhenReady("duo:message", { text });
+    },
+    [emitWhenReady],
+  );
 
   // ═══ END SESSION ══════════════════════════════════════════════════
   const endSession = useCallback(() => {
     if (!store.getState().active) return;
-    getSocket().emit("duo:end-session");
+    getSocket()?.emit("duo:end-session");
     analytics.track("soullink_leave", { room_code: store.getState().roomCode || "" });
     store.getState().endSession();
-    disconnectSocket();
+    clearPollInterval();
+    clearHeartbeat();
     hasConnectedOnceRef.current = false;
-    if (heartbeatRef.current) clearInterval(heartbeatRef.current);
+    setTimeout(() => {
+      if (!store.getState().active) disconnectSocket();
+    }, 100);
     addToast("SoulLink session ended", "info");
-  }, [addToast]);
+  }, [addToast, clearHeartbeat, clearPollInterval]);
 
   // ═══ AUTO-REJOIN ON PAGE RELOAD ═══════════════════════════════════
   // This must be idempotent — StrictMode will call it twice.
@@ -327,14 +348,16 @@ export function useDuo({
       rejoinAttemptedRef.current = true;
       console.log("[Duo] Persisted session found, rejoining…", saved.roomCode);
       addToast("Reconnecting to SoulLink…", "info");
+      const wasConnected = Boolean(getSocket()?.connected);
       waitForConnection()
         .then((socket) => {
-          console.log("[Duo] Reconnected, emitting duo:join");
-          socket.emit("duo:join", {
-            code: saved.roomCode,
-            name: saved.myName,
-            role: saved.role,
-          });
+          if (wasConnected) {
+            socket.emit("duo:join", {
+              code: saved.roomCode,
+              name: saved.myName,
+              role: saved.role,
+            });
+          }
         })
         .catch(() => {
           console.warn("[Duo] Rejoin failed — clearing stale session");
@@ -382,22 +405,21 @@ export function useDuo({
         // ── Socket connected (first connect or reconnect) ──────
         case "connect": {
           const saved = getPersistedSession();
-          if (
-            saved?.roomCode &&
-            saved?.myName &&
-            saved?.role &&
-            store.getState().active
-          ) {
+          const st = store.getState();
+          const joinCode = st.roomCode || saved?.roomCode;
+          const joinName = st.myName || saved?.myName;
+          const joinRole = st.role || saved?.role;
+          if (joinCode && joinName && joinRole && st.active) {
             const isReconnect = hasConnectedOnceRef.current;
             hasConnectedOnceRef.current = true;
             console.log(
               `[Duo] Socket ${isReconnect ? "re" : ""}connected, joining room`,
-              saved.roomCode,
+              joinCode,
             );
-            getSocket().emit("duo:join", {
-              code: saved.roomCode,
-              name: saved.myName,
-              role: saved.role,
+            getSocket()?.emit("duo:join", {
+              code: joinCode,
+              name: joinName,
+              role: joinRole,
             });
             if (isReconnect) {
               callbackRefs.current.addToast(
@@ -444,7 +466,7 @@ export function useDuo({
             if (cs) {
               const q = callbackRefs.current.queueRef?.current;
               setTimeout(() => {
-                getSocket().emit("duo:sync-song-change", {
+                getSocket()?.emit("duo:sync-song-change", {
                   song: cs,
                   queue: q?.length ? q : [cs],
                   queueIndex: q?.length
@@ -456,7 +478,7 @@ export function useDuo({
                 });
                 const audio = callbackRefs.current.audioRef.current;
                 if (audio && !audio.paused) {
-                  getSocket().emit("duo:sync-play", {
+                  getSocket()?.emit("duo:sync-play", {
                     currentTime: audio.currentTime,
                     songId: cs.id,
                   });
@@ -494,7 +516,7 @@ export function useDuo({
             if (cs) {
               const q = callbackRefs.current.queueRef?.current;
               setTimeout(() => {
-                getSocket().emit("duo:sync-song-change", {
+                getSocket()?.emit("duo:sync-song-change", {
                   song: cs,
                   queue: q?.length ? q : [cs],
                   queueIndex: q?.length
@@ -506,7 +528,7 @@ export function useDuo({
                 });
                 const audio = callbackRefs.current.audioRef.current;
                 if (audio && !audio.paused) {
-                  getSocket().emit("duo:sync-play", {
+                  getSocket()?.emit("duo:sync-play", {
                     currentTime: audio.currentTime,
                     songId: cs.id,
                   });
@@ -641,8 +663,9 @@ export function useDuo({
         // ── Session ended by partner ───────────────────────────
         case "duo:session-ended": {
           store.getState().endSession(data?.songHistory);
+          clearPollInterval();
+          clearHeartbeat();
           disconnectSocket();
-          if (heartbeatRef.current) clearInterval(heartbeatRef.current);
           hasConnectedOnceRef.current = false;
           callbackRefs.current.addToast("SoulLink ended by partner", "info");
           break;
@@ -666,20 +689,32 @@ export function useDuo({
 
   // ═══ HEARTBEAT ════════════════════════════════════════════════════
   useEffect(() => {
+    const startHeartbeat = () => {
+      if (heartbeatRef.current) return;
+      heartbeatRef.current = setInterval(() => {
+        const code = useDuoStore.getState().roomCode;
+        if (code) getSocket()?.emit("duo:heartbeat", { code });
+      }, 5000);
+    };
+
+    if (store.getState().active) {
+      startHeartbeat();
+    }
+
     const unsub = store.subscribe((state, prev) => {
       if (state.active && !prev.active) {
-        heartbeatRef.current = setInterval(() => {
-          const code = useDuoStore.getState().roomCode;
-          if (code) getSocket().emit("duo:heartbeat", { code });
-        }, 5000);
+        startHeartbeat();
       }
-      if (!state.active && prev.active && heartbeatRef.current) {
-        clearInterval(heartbeatRef.current);
-        heartbeatRef.current = null;
+      if (!state.active && prev.active) {
+        clearHeartbeat();
       }
     });
-    return unsub;
-  }, []);
+    return () => {
+      unsub();
+      clearHeartbeat();
+      clearPollInterval();
+    };
+  }, [clearHeartbeat, clearPollInterval]);
 
   return useMemo(
     () => ({

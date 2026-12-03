@@ -25,22 +25,40 @@ async function fixGoogleIdIndex(): Promise<void> {
   }
 }
 
-export async function connectMongoDB(): Promise<void> {
+let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+
+export function stopMongoReconnect(): void {
+  if (reconnectTimer) {
+    clearTimeout(reconnectTimer);
+    reconnectTimer = null;
+  }
+}
+
+export async function connectMongoDB(attempt = 0): Promise<void> {
   const uri = process.env.MONGODB_URI;
   if (!uri) {
     console.warn("[MongoDB] MONGODB_URI not set — skipping connection");
     return;
   }
 
+  stopMongoReconnect();
+
   try {
     await mongoose.connect(uri, {
       dbName: "soulsync",
+      serverSelectionTimeoutMS: 5000,
+      connectTimeoutMS: 5000,
+      socketTimeoutMS: 20000,
     });
     console.log("[MongoDB] Connected successfully");
     await fixGoogleIdIndex();
   } catch (err) {
     console.error("[MongoDB] Connection error:", err);
-    // Don't crash — allow app to work without DB in dev
+    const delayMs = Math.min(5000 * Math.pow(2, Math.min(attempt, 3)), 30000);
+    reconnectTimer = setTimeout(() => {
+      connectMongoDB(attempt + 1).catch(() => {});
+    }, delayMs);
+    reconnectTimer.unref?.();
   }
 }
 

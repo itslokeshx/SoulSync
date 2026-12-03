@@ -59,6 +59,15 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       }
     }
     init();
+
+    const handleUnauthorized = () => {
+      setUser(null);
+      analytics.setUserId(null);
+    };
+    window.addEventListener("soulsync:unauthorized", handleUnauthorized);
+    return () => {
+      window.removeEventListener("soulsync:unauthorized", handleUnauthorized);
+    };
   }, []);
 
   const login = useCallback(async (googleCredential: string) => {

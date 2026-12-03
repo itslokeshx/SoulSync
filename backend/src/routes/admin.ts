@@ -1,4 +1,5 @@
 import { Router, Request, Response } from "express";
+import crypto from "crypto";
 import jwt from "jsonwebtoken";
 import { rateLimiter } from "../middleware/rateLimiter.js";
 import { adminAuthMiddleware, AdminAuthRequest } from "../middleware/adminAuth.js";
@@ -6,13 +7,30 @@ import { FeedbackService } from "../services/feedbackService.js";
 
 const router = Router();
 
+function safeSecretEqual(input: unknown, expected: string): boolean {
+  if (typeof input !== "string" || !expected) return false;
+  const hashA = crypto.createHash("sha256").update(input).digest();
+  const hashB = crypto.createHash("sha256").update(expected).digest();
+  return crypto.timingSafeEqual(hashA, hashB);
+}
+
+function getAdminCookieOptions() {
+  const isProd = process.env.NODE_ENV === "production" || !!process.env.RENDER;
+  return {
+    httpOnly: true,
+    secure: isProd,
+    sameSite: (isProd ? "none" : "lax") as "none" | "lax",
+    path: "/",
+  };
+}
+
 // Password gate verification. Returns a signed JWT token on success.
 router.post(
   "/login",
   rateLimiter(5, 60000),
   async (req: Request, res: Response): Promise<void> => {
     try {
-      const { password } = req.body;
+      const password = req.body?.password;
 
       const secret = process.env.ADMIN_SECRET;
       if (!secret) {
@@ -20,7 +38,7 @@ router.post(
         return;
       }
 
-      if (password !== secret) {
+      if (!safeSecretEqual(password, secret)) {
         res.status(401).json({ error: "Invalid admin password." });
         return;
       }
@@ -36,10 +54,7 @@ router.post(
 
       // Set cookie
       res.cookie("soulsync_admin_token", token, {
-        httpOnly: true,
-        secure: process.env.NODE_ENV === "production",
-        sameSite: "strict",
-        path: "/",
+        ...getAdminCookieOptions(),
         maxAge: 24 * 60 * 60 * 1000, // 24 hours
       });
 
@@ -53,12 +68,7 @@ router.post(
 
 // Clears the admin token cookie
 router.post("/logout", (_req: Request, res: Response): void => {
-  res.clearCookie("soulsync_admin_token", {
-    httpOnly: true,
-    secure: process.env.NODE_ENV === "production",
-    sameSite: "strict",
-    path: "/",
-  });
+  res.clearCookie("soulsync_admin_token", getAdminCookieOptions());
   res.json({ success: true });
 });
 

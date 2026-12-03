@@ -31,6 +31,10 @@ export function rateLimiter(maxRequests = 60, windowMs = 60000) {
     const entry = store.get(key);
 
     if (!entry || now > entry.resetAt) {
+      if (store.size >= 10000) {
+        const oldestKey = store.keys().next().value;
+        if (oldestKey) store.delete(oldestKey);
+      }
       store.set(key, { count: 1, resetAt: now + windowMs });
       next();
       return;
@@ -39,12 +43,6 @@ export function rateLimiter(maxRequests = 60, windowMs = 60000) {
     if (entry.count >= maxRequests) {
       res.status(429).json({ error: "Too many requests. Please slow down." });
       return;
-    }
-
-    // Bound in-memory store size under bursty traffic
-    if (store.size > 10000) {
-      const oldestKey = store.keys().next().value;
-      if (oldestKey) store.delete(oldestKey);
     }
 
     entry.count++;

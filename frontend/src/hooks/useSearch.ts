@@ -1,7 +1,6 @@
 import { useState, useEffect, useRef, useCallback } from "react";
-import axios from "axios";
 import { useDebounce } from "use-debounce";
-import { BACKEND_URL as API } from "../api/backend";
+import { api } from "../api/backend";
 
 export interface SmartSearchResult {
   songs: any[];
@@ -155,10 +154,10 @@ export function useSearch() {
     if (suggestionAbortRef.current) suggestionAbortRef.current.abort();
     suggestionAbortRef.current = new AbortController();
     try {
-      const res = await axios.get(`${API}/api/search/suggestions`, {
+      const res = await api.get("/api/search/suggestions", {
         params: { q },
         signal: suggestionAbortRef.current.signal,
-        withCredentials: true,
+        timeout: 10000,
       });
       const remote: Suggestion[] = (res.data.suggestions || []).map(
         (s: any) => ({
@@ -196,6 +195,7 @@ export function useSearch() {
   // ── Local + remote suggestions on debounced input ───────────────────────
   useEffect(() => {
     if (!debouncedSuggestion || debouncedSuggestion.trim().length < 2) {
+      suggestionAbortRef.current?.abort();
       const recent = getRecentSearches();
       setSuggestions(
         recent.map((q) => ({ type: "query" as const, text: q, query: q })),
@@ -241,6 +241,7 @@ export function useSearch() {
   const doSearch = useCallback(async (q: string) => {
     const term = q.trim().toLowerCase();
     if (term.length < 2) {
+      abortRef.current?.abort();
       setResult(null);
       setState("idle");
       return;
@@ -254,10 +255,10 @@ export function useSearch() {
     abortRef.current = new AbortController();
 
     try {
-      const { data } = await axios.get<SmartSearchResult>(`${API}/api/search`, {
+      const { data } = await api.get<SmartSearchResult>("/api/search", {
         params: { q: term, limit: 50 },
         signal: abortRef.current.signal,
-        withCredentials: true,
+        timeout: 10000,
       });
 
       // Ensure arrays are always defined to prevent runtime errors
@@ -284,11 +285,20 @@ export function useSearch() {
     doSearch(debouncedQuery);
   }, [debouncedQuery, doSearch]);
 
+  useEffect(() => {
+    return () => {
+      abortRef.current?.abort();
+      suggestionAbortRef.current?.abort();
+    };
+  }, []);
+
   const loadMore = useCallback(() => {
     // Current backend returns full results for ultra-fast performance.
   }, []);
 
   const reset = useCallback(() => {
+    abortRef.current?.abort();
+    suggestionAbortRef.current?.abort();
     setQuery("");
     setResult(null);
     setState("idle");

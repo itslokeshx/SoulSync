@@ -24,13 +24,11 @@ export async function importSpotifyPlaylist(
     };
 
     // ── Method 1: Embed page (most reliable) ───────────────────────
+    const embedController = new AbortController();
+    const embedTimer = setTimeout(() => embedController.abort(), 12000);
     try {
         const embedUrl = `https://open.spotify.com/embed/playlist/${playlistId}`;
-        const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(), 12000);
-
-        const res = await fetch(embedUrl, { headers, signal: controller.signal });
-        clearTimeout(timer);
+        const res = await fetch(embedUrl, { headers, signal: embedController.signal });
         const html = await res.text();
 
         const nextDataMatch = html.match(
@@ -76,15 +74,16 @@ export async function importSpotifyPlaylist(
         }
         console.warn("[Spotify] Embed method failed:", err.message);
         // Fall through to next method
+    } finally {
+        clearTimeout(embedTimer);
     }
 
     // ── Method 2: Main page scrape ─────────────────────────────────
+    const pageController = new AbortController();
+    const pageTimer = setTimeout(() => pageController.abort(), 10000);
     try {
-        const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(), 10000);
-
-        const res = await fetch(url, { headers, signal: controller.signal });
-        clearTimeout(timer);
+        const canonicalUrl = `https://open.spotify.com/playlist/${playlistId}`;
+        const res = await fetch(canonicalUrl, { headers, signal: pageController.signal });
         const html = await res.text();
 
         // Try JSON-LD
@@ -184,6 +183,8 @@ export async function importSpotifyPlaylist(
             throw new Error("Request timed out. Try again.");
         }
         console.warn("[Spotify] Main page method failed:", err.message);
+    } finally {
+        clearTimeout(pageTimer);
     }
 
     throw new Error(

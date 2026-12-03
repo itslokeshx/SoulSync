@@ -64,11 +64,10 @@ router.get("/", softAuth, async (req: SoftAuthRequest, res: Response): Promise<v
     /* miss */
   }
 
-  const { queries, knownArtist } = buildSearchQueries(q);
-  const [primaryQuery, ...fallbackQueries] = queries;
-
   markUserQueryStart();
   try {
+    const { queries, knownArtist } = buildSearchQueries(q);
+    const [primaryQuery, ...fallbackQueries] = queries;
     // Phase 0: Inject pinned songs for known queries ───────────────
     // These are real JioSaavn IDs that wrapper search never surfaces
     // (e.g. Ed Sheeran's "Shape of You" is buried by covers).
@@ -324,18 +323,28 @@ router.get("/", softAuth, async (req: SoftAuthRequest, res: Response): Promise<v
       await redisSet(cacheKey, JSON.stringify(result), ttl).catch(() => {});
     }
     res.json({ ...result, songs, total: songs.length });
+  } catch (err) {
+    console.error("[Search] Query error:", err);
+    if (!res.headersSent) {
+      res.status(500).json({
+        error: "Search failed",
+        songs: [],
+        artists: [],
+        albums: [],
+      });
+    }
   } finally {
     markUserQueryEnd();
   }
 });
 
 router.get("/smart", async (req: any, res: Response): Promise<void> => {
-  const { q } = req.query as { q: string };
-  if (!q || q.trim().length < 1) {
-    res.status(400).json({ error: "Query required" });
-    return;
-  }
   try {
+    const q = typeof req.query?.q === "string" ? req.query.q.trim() : "";
+    if (q.length < 1) {
+      res.status(400).json({ error: "Query required" });
+      return;
+    }
     markUserQueryStart();
     const result = await enhancedSearch(q, "all", 50);
     res.json(result);

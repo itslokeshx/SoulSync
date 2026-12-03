@@ -1,4 +1,4 @@
-import { io, Socket } from "socket.io-client";
+import type { Socket } from "socket.io-client";
 import { BACKEND_URL as API_BACKEND_URL, getNativeToken } from "../api/backend";
 
 const BACKEND_URL = (
@@ -6,6 +6,7 @@ const BACKEND_URL = (
 ).replace(/\/$/, "");
 
 let socket: Socket | null = null;
+let socketInitPromise: Promise<Socket> | null = null;
 
 // ── Callback bridge ────────────────────────────────────────────────
 // Instead of letting external code attach listeners to the socket
@@ -35,17 +36,27 @@ const DUO_EVENTS = [
   "duo:error",
 ] as const;
 
-export function getSocket(): Socket {
-  if (!socket) {
+export function getSocket(): Socket | null {
+  return socket;
+}
+
+async function getOrCreateSocket(): Promise<Socket> {
+  if (socket) return socket;
+  if (socketInitPromise) return socketInitPromise;
+
+  socketInitPromise = (async () => {
+    const { io } = await import("socket.io-client");
+    if (socket) return socket;
+
     console.log("[DuoSocket] Creating socket →", BACKEND_URL);
-    socket = io(BACKEND_URL, {
+    const created = io(BACKEND_URL, {
       autoConnect: false,
       reconnection: true,
       reconnectionAttempts: Infinity,
       reconnectionDelay: 1000,
       reconnectionDelayMax: 5000,
       timeout: 20_000,
-      transports: ["websocket"],
+      transports: ["polling", "websocket"],
       upgrade: true,
       auth: (cb) => {
         const token = getNativeToken();
@@ -53,61 +64,62 @@ export function getSocket(): Socket {
       },
     });
 
-    // ── Lifecycle logging ────────────────────────────────────────
-    socket.on("connect", () => {
+    created.on("connect", () => {
       console.log(
         "[DuoSocket] ✅ Connected:",
-        socket?.id,
+        created.id,
         "transport:",
-        socket?.io?.engine?.transport?.name,
+        created.io?.engine?.transport?.name,
       );
-      // Forward to callback bridge
       _duoCallback?.("connect");
     });
 
-    socket.on("disconnect", (reason) => {
+    created.on("disconnect", (reason) => {
       console.log("[DuoSocket] ❌ Disconnected:", reason);
       _duoCallback?.("disconnect", reason);
     });
 
-    socket.on("connect_error", (err) => {
+    created.on("connect_error", (err) => {
       console.warn("[DuoSocket] ❌ Connection error:", err.message);
       _duoCallback?.("connect_error", err);
     });
 
-    socket.io.on("reconnect_attempt", (attempt) => {
+    created.io.on("reconnect_attempt", (attempt) => {
       console.log("[DuoSocket] 🔄 Reconnect attempt", attempt);
     });
 
-    socket.io.on("reconnect", (attempt) => {
+    created.io.on("reconnect", (attempt) => {
       console.log("[DuoSocket] ✅ Reconnected after", attempt, "attempts");
     });
 
-    socket.io.on("error", (err) => {
+    created.io.on("error", (err) => {
       console.warn("[DuoSocket] ❌ Manager error:", err.message);
     });
 
-    // ── Forward ALL duo events through the callback bridge ───────
-    // These listeners live on THIS socket instance and die with it.
-    // The _duoCallback is module-level and survives socket recreation.
     for (const ev of DUO_EVENTS) {
-      socket.on(ev, (data: any) => {
+      created.on(ev, (data: any) => {
         _duoCallback?.(ev, data);
       });
     }
-  }
-  return socket;
+
+    socket = created;
+    return created;
+  })().finally(() => {
+    socketInitPromise = null;
+  });
+
+  return socketInitPromise;
 }
 
 /**
  * Connect the socket and return a Promise that resolves once connected.
  * If already connected, resolves immediately.
  */
-export function waitForConnection(timeoutMs = 15_000): Promise<Socket> {
-  const s = getSocket();
+export async function waitForConnection(timeoutMs = 15_000): Promise<Socket> {
+  const s = await getOrCreateSocket();
   if (s.connected) {
     console.log("[DuoSocket] Already connected:", s.id);
-    return Promise.resolve(s);
+    return s;
   }
 
   console.log(
@@ -138,20 +150,13 @@ export function waitForConnection(timeoutMs = 15_000): Promise<Socket> {
   });
 }
 
-export function connectSocket(): Socket {
-  const s = getSocket();
-  if (!s.connected) s.connect();
-  return s;
-}
-
 /**
  * Fully destroy the socket singleton.
  * ONLY call when the session is intentionally ended.
- * The callback bridge (_duoCallback) is NOT cleared — it persists
- * so that a future getSocket() call will forward events correctly.
  */
 export function disconnectSocket(): void {
   if (socket) {
+    socket.removeAllListeners();
     socket.disconnect();
     socket = null;
   }

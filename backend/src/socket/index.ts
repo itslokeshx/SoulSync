@@ -2,6 +2,7 @@ import { Server as HttpServer } from "http";
 import { Server, Socket } from "socket.io";
 import jwt from "jsonwebtoken";
 import { setupRoomHandlers } from "./roomHandlers.js";
+import { isAllowedOrigin } from "../utils/cors.js";
 
 interface AuthenticatedSocket extends Socket {
   userId?: string;
@@ -17,18 +18,9 @@ export function initializeSocket(httpServer: HttpServer): Server {
     allowUpgrades: true,
     cors: {
       origin: (origin, callback) => {
-        if (!origin) return callback(null, true);
-        if (
-          origin === "https://localhost" ||
-          origin === "capacitor://localhost" ||
-          origin === "http://localhost"
-        )
+        if (isAllowedOrigin(origin, FRONTEND_URL)) {
           return callback(null, true);
-        if (origin === FRONTEND_URL) return callback(null, true);
-        if (/^http:\/\/localhost:\d+$/.test(origin))
-          return callback(null, true);
-        // Allow any Vercel preview / production deploy
-        if (/\.vercel\.app$/.test(origin)) return callback(null, true);
+        }
         console.warn(`[Socket CORS] Blocked origin: ${origin}`);
         callback(new Error("Not allowed by CORS"));
       },

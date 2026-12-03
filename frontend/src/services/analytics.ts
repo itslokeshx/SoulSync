@@ -1,6 +1,5 @@
 import { Capacitor } from "@capacitor/core";
 import { FirebaseAnalytics } from "@capacitor-community/firebase-analytics";
-import { logEvent as logWebEvent, setUserId as setWebUserId, setUserProperties as setWebUserProperties } from "firebase/analytics";
 import { getWebAnalytics } from "../lib/firebase";
 
 export interface AnalyticsEventParams {
@@ -55,7 +54,8 @@ export class AnalyticsService {
       } else {
         const webAnalytics = await getWebAnalytics();
         if (webAnalytics) {
-          logWebEvent(webAnalytics, eventName, cleanParams);
+          const { logEvent } = await import("firebase/analytics");
+          logEvent(webAnalytics, eventName, cleanParams);
         }
       }
     } catch {
@@ -77,7 +77,8 @@ export class AnalyticsService {
       } else {
         const webAnalytics = await getWebAnalytics();
         if (webAnalytics) {
-          logWebEvent(webAnalytics, "page_view", {
+          const { logEvent } = await import("firebase/analytics");
+          logEvent(webAnalytics, "page_view", {
             page_title: cleanScreen,
             page_location: typeof window !== "undefined" ? window.location.href : "",
             page_path: screenName,
@@ -99,7 +100,8 @@ export class AnalyticsService {
       } else {
         const webAnalytics = await getWebAnalytics();
         if (webAnalytics) {
-          setWebUserId(webAnalytics, userId);
+          const { setUserId } = await import("firebase/analytics");
+          setUserId(webAnalytics, userId);
         }
       }
     } catch {
@@ -121,7 +123,8 @@ export class AnalyticsService {
       } else {
         const webAnalytics = await getWebAnalytics();
         if (webAnalytics) {
-          setWebUserProperties(webAnalytics, { [name]: valStr });
+          const { setUserProperties } = await import("firebase/analytics");
+          setUserProperties(webAnalytics, { [name]: valStr });
         }
       }
     } catch {

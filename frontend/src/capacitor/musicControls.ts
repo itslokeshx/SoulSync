@@ -171,6 +171,10 @@ export function updateMediaMetadata(song: any, isPlaying: boolean) {
 
   // ── Native: Update the foreground service notification ──
   if (isNative()) {
+    if (!isPlaying && _positionTimer) {
+      clearInterval(_positionTimer);
+      _positionTimer = null;
+    }
     const audio = document.querySelector("audio") as HTMLAudioElement;
     NativeMusicControls.updateNotification({
       title,

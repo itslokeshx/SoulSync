@@ -49,7 +49,6 @@ export async function importYoutubeMusicPlaylist(
                 Accept: "text/html",
             },
         });
-        clearTimeout(timer);
 
         const html = await res.text();
 
@@ -183,10 +182,11 @@ export async function importYoutubeMusicPlaylist(
             success: true,
         };
     } catch (err: any) {
-        clearTimeout(timer);
         if (err.name === "AbortError") {
             throw new Error("Request timed out. YouTube may be slow — try again.");
         }
         throw err;
+    } finally {
+        clearTimeout(timer);
     }
 }

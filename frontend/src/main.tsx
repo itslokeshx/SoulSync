@@ -6,6 +6,7 @@ import { AuthProvider } from "./auth/AuthContext";
 import { Toaster } from "react-hot-toast";
 import App from "./App";
 import { Analytics } from "@vercel/analytics/react";
+import { ErrorBoundary } from "./components/ErrorBoundary";
 import "./index.css";
 import { initCapacitor } from "./capacitor";
 import { isNative } from "./utils/platform";
@@ -72,7 +73,9 @@ ReactDOM.createRoot(document.getElementById("root")!).render(
       <QueryClientProvider client={queryClient}>
         <NetworkProvider>
           <AuthProvider>
-            <App />
+            <ErrorBoundary scope="root">
+              <App />
+            </ErrorBoundary>
             <Analytics />
             <Toaster
               position="top-center"

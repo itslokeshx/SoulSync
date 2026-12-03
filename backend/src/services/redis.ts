@@ -1,5 +1,9 @@
 // Redis service using Upstash REST API with in-memory fallback
 
+const MAX_MEMORY_ENTRIES = 5000;
+const REDIS_TIMEOUT_MS = 2000;
+const REDIS_BACKOFF_MS = 30000;
+
 const memoryStore = new Map<
   string,
   { value: string; expiresAt: number | null }
@@ -8,9 +12,25 @@ const memoryStore = new Map<
 const REDIS_URL = process.env.UPSTASH_REDIS_REST_URL;
 const REDIS_TOKEN = process.env.UPSTASH_REDIS_REST_TOKEN;
 const useRedis = !!(REDIS_URL && REDIS_TOKEN);
+let redisBackoffUntil = 0;
+
+function setMemoryEntry(
+  key: string,
+  value: string,
+  expiresAt: number | null,
+): void {
+  if (!memoryStore.has(key) && memoryStore.size >= MAX_MEMORY_ENTRIES) {
+    const oldestKey = memoryStore.keys().next().value;
+    if (oldestKey) memoryStore.delete(oldestKey);
+  }
+  memoryStore.set(key, { value, expiresAt });
+}
 
 async function redisRequest(command: string[]): Promise<unknown> {
   if (!useRedis) throw new Error("Redis not configured");
+  if (Date.now() < redisBackoffUntil) {
+    throw new Error("Redis temporarily backed off");
+  }
 
   try {
     const res = await fetch(`${REDIS_URL}`, {
@@ -20,6 +40,7 @@ async function redisRequest(command: string[]): Promise<unknown> {
         "Content-Type": "application/json",
       },
       body: JSON.stringify(command),
+      signal: AbortSignal.timeout(REDIS_TIMEOUT_MS),
     });
 
     if (!res.ok) {
@@ -29,6 +50,7 @@ async function redisRequest(command: string[]): Promise<unknown> {
     const data = (await res.json()) as { result: unknown };
     return data.result;
   } catch (error) {
+    redisBackoffUntil = Date.now() + REDIS_BACKOFF_MS;
     console.error(`[Redis Request Failed] Command: ${JSON.stringify(command)}, Error:`, error);
     throw error;
   }
@@ -72,10 +94,11 @@ export async function redisSet(
     }
   }
 
-  memoryStore.set(key, {
+  setMemoryEntry(
+    key,
     value,
-    expiresAt: ttlSeconds ? Date.now() + ttlSeconds * 1000 : null,
-  });
+    ttlSeconds ? Date.now() + ttlSeconds * 1000 : null,
+  );
 }
 
 export async function redisDel(key: string): Promise<void> {
@@ -102,12 +125,12 @@ export async function redisIncr(key: string): Promise<number> {
     }
   }
 
+  const now = Date.now();
   const entry = memoryStore.get(key);
-  const val = entry ? parseInt(entry.value, 10) + 1 : 1;
-  memoryStore.set(key, {
-    value: String(val),
-    expiresAt: entry?.expiresAt ?? null,
-  });
+  const isFresh = entry && (!entry.expiresAt || now <= entry.expiresAt);
+  const parsed = isFresh ? parseInt(entry.value, 10) : 0;
+  const val = Number.isFinite(parsed) && parsed > 0 ? parsed + 1 : 1;
+  setMemoryEntry(key, String(val), isFresh ? entry.expiresAt : null);
   return val;
 }
 

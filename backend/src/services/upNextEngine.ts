@@ -19,6 +19,7 @@
 import {
   Song,
   fetchSongById,
+  fetchSongsByIds,
   getSuggestions,
   searchSongs,
   normalizeSongsToCanonical,
@@ -362,11 +363,11 @@ export async function predictNextTracks(
       .limit(30)
       .lean();
 
-    for (const co of coOccurrences) {
-      try {
-        const song = await fetchSongById(co.songIdB);
-        if (song) addCandidate(song, 0);
-      } catch {}
+    if (coOccurrences.length > 0) {
+      const coSongs = await fetchSongsByIds(coOccurrences.map((c) => c.songIdB));
+      for (const song of coSongs) {
+        addCandidate(song, 0);
+      }
     }
     console.log(`[UpNext] Tier 0 (co-occurrence): ${coOccurrences.length} records`);
   } catch {}

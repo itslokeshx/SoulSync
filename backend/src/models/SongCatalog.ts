@@ -23,7 +23,7 @@ export interface ISongCatalog extends Document {
 
 const SongCatalogSchema = new Schema<ISongCatalog>(
   {
-    songId: { type: String, required: true, unique: true, index: true },
+    songId: { type: String, required: true, unique: true },
     name: { type: String, required: true },
     primaryArtists: { type: String, default: "" },
     image: { type: String, default: "/placeholder.png" },

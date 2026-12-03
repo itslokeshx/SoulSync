@@ -135,28 +135,46 @@ api.interceptors.response.use(
       console.warn(`[API] Music service degraded (503) — backing off requests for ${retryAfter}s`);
     }
 
-    // Specifically silence 401s from /api/auth/me and /api/playlists which are expected for guests
+    // Silence expected guest 401s on /api/auth/me & /api/playlists while clearing expired sessions elsewhere
     if (error.response?.status === 401) {
-      const url = error.config?.url || "";
-      if (url.includes("/api/auth/me") || url.includes("/api/playlists")) {
-        // Return a mocked successful-looking rejection to prevent console.error spam from Unhandled Rejections
-        return Promise.reject({ ...error, isExpectedAuthError: true });
+      const url = String(error.config?.url || "");
+      const isExpectedGuestCheck =
+        url.includes("/api/auth/me") || url.includes("/api/playlists");
+      if (isExpectedGuestCheck) {
+        (error as any).isExpectedAuthError = true;
+        return Promise.reject(error);
+      }
+
+      const isCredentialOrAdminAttempt =
+        url.includes("/api/auth/login") ||
+        url.includes("/api/auth/register") ||
+        url.includes("/api/auth/google") ||
+        url.includes("/api/admin") ||
+        url.includes("/api/announcements/admin") ||
+        url.includes("/api/feedback/admin");
+      if (!isCredentialOrAdminAttempt) {
+        clearNativeToken().catch(() => {});
+        if (typeof window !== "undefined") {
+          window.dispatchEvent(new CustomEvent("soulsync:unauthorized"));
+        }
       }
     }
     return Promise.reject(error);
   },
 );
 
-// Wake up backend on first load (Render free tier sleeps after 15 min)
-let _wakeUpDone = false;
+// Wake up backend on first load using a shared single-flight promise (Render free tier sleeps after 15 min)
+let _wakeUpPromise: Promise<void> | null = null;
 async function ensureBackendAwake() {
-  if (_wakeUpDone) return;
-  _wakeUpDone = true;
-  try {
-    await api.get("/health", { timeout: 45000 });
-  } catch {
-    // Backend might be sleeping or health check blocked by client extension — continue
+  if (!_wakeUpPromise) {
+    _wakeUpPromise = api
+      .get("/health", { timeout: 45000 })
+      .then(() => undefined)
+      .catch(() => {
+        _wakeUpPromise = null;
+      });
   }
+  return _wakeUpPromise;
 }
 
 // ── Auth ────────────────────────────────────────────────────────────────────
@@ -165,7 +183,7 @@ export async function loginWithGoogle(
 ): Promise<{ user: User; isNewUser: boolean }> {
   // Ensure backend is awake before login attempt
   await ensureBackendAwake();
-  // Retry up to 3 times for cold-start scenarios
+  // Retry transient network / 5xx errors for cold-start scenarios only
   let lastErr: unknown;
   for (let attempt = 0; attempt < 3; attempt++) {
     try {
@@ -181,11 +199,12 @@ export async function loginWithGoogle(
         await saveNativeToken(data.token);
       }
       return data;
-    } catch (err) {
+    } catch (err: any) {
       lastErr = err;
-      if (attempt < 2) {
-        await new Promise((r) => setTimeout(r, 2000 * (attempt + 1)));
-      }
+      const status = err?.response?.status;
+      const isTransient = !status || status >= 500;
+      if (!isTransient || attempt >= 2) break;
+      await new Promise((r) => setTimeout(r, 2000 * (attempt + 1)));
     }
   }
   throw lastErr;

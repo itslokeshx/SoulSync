@@ -2,11 +2,13 @@ import React, {
   createContext,
   useContext,
   useEffect,
+  useMemo,
   useRef,
   useCallback,
 } from "react";
 import { usePlayerStore } from "../store/playerStore";
 import { useQueueStore } from "../store/queueStore";
+import { useOfflineStore } from "../store/offlineStore";
 import {
   logHistory,
   getAutoplaySongs,
@@ -51,31 +53,29 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({
   children,
 }) => {
   const audioRef = useRef<HTMLAudioElement | null>(null);
-  const {
-    currentSong,
-    isPlaying,
-    volume,
-    isMuted,
-    repeatMode,
-    autoplay,
-    currentTime,
-    duration,
-    setCurrentTime,
-    setDuration,
-    togglePlay,
-    playSong,
-    updateCurrentSongMedia,
-    pause,
-    resume,
-    seekTo,
-    setIsPlaying,
-    sleepTimerActive,
-    sleepTimerSecondsLeft,
-    sleepTimerEndOnTrack,
-    setSleepTimer,
-  } = usePlayerStore();
+  const currentSong = usePlayerStore((s) => s.currentSong);
+  const isPlaying = usePlayerStore((s) => s.isPlaying);
+  const volume = usePlayerStore((s) => s.volume);
+  const isMuted = usePlayerStore((s) => s.isMuted);
+  const repeatMode = usePlayerStore((s) => s.repeatMode);
+  const autoplay = usePlayerStore((s) => s.autoplay);
+  const setCurrentTime = usePlayerStore((s) => s.setCurrentTime);
+  const setDuration = usePlayerStore((s) => s.setDuration);
+  const playSong = usePlayerStore((s) => s.playSong);
+  const updateCurrentSongMedia = usePlayerStore((s) => s.updateCurrentSongMedia);
+  const pause = usePlayerStore((s) => s.pause);
+  const resume = usePlayerStore((s) => s.resume);
+  const seekTo = usePlayerStore((s) => s.seekTo);
+  const setIsPlaying = usePlayerStore((s) => s.setIsPlaying);
+  const sleepTimerActive = usePlayerStore((s) => s.sleepTimerActive);
+  const sleepTimerSecondsLeft = usePlayerStore((s) => s.sleepTimerSecondsLeft);
+  const sleepTimerEndOnTrack = usePlayerStore((s) => s.sleepTimerEndOnTrack);
 
-  const { next, prev, queue, queueIndex, addLast } = useQueueStore();
+  const queue = useQueueStore((s) => s.queue);
+  const queueIndex = useQueueStore((s) => s.queueIndex);
+  const next = useQueueStore((s) => s.next);
+  const prev = useQueueStore((s) => s.prev);
+  const addLast = useQueueStore((s) => s.addLast);
 
   // ── Refs & Synchronization Flags ──────────────────────────────────
   const isRemoteActionRef = useRef(false);
@@ -178,23 +178,71 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({
 
   // Tracks which song ID already attempted an onError stream refresh so we never loop.
   const retriedStreamIdRef = useRef<string | null>(null);
+  const loadedSongIdRef = useRef<string | null>(null);
+  const activeBlobUrlRef = useRef<string | null>(null);
+  const errorTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const autoplayTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const prefetchTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  // ── consolidated Audio & Source Control ─────────────────────────
-  // Fixes the "image only changed" race condition by ensuring play()
-  // is only called after src is set and ready.
+  const revokeActiveBlobUrl = useCallback(() => {
+    if (activeBlobUrlRef.current) {
+      URL.revokeObjectURL(activeBlobUrlRef.current);
+      activeBlobUrlRef.current = null;
+    }
+  }, []);
+
+  const clearPendingPlaybackTimers = useCallback(() => {
+    if (errorTimerRef.current) {
+      clearTimeout(errorTimerRef.current);
+      errorTimerRef.current = null;
+    }
+    if (autoplayTimerRef.current) {
+      clearTimeout(autoplayTimerRef.current);
+      autoplayTimerRef.current = null;
+    }
+    if (prefetchTimerRef.current) {
+      clearTimeout(prefetchTimerRef.current);
+      prefetchTimerRef.current = null;
+    }
+  }, []);
+
   useEffect(() => {
-    if (!audioRef.current || !currentSong) return;
+    return () => {
+      clearPendingPlaybackTimers();
+      if (srcChangedTimerRef.current) {
+        clearTimeout(srcChangedTimerRef.current);
+        srcChangedTimerRef.current = null;
+      }
+      revokeActiveBlobUrl();
+    };
+  }, [clearPendingPlaybackTimers, revokeActiveBlobUrl]);
+
+  // ── Consolidated Audio Source Control (runs ONLY when track changes) ─
+  useEffect(() => {
+    clearPendingPlaybackTimers();
+    loadedSongIdRef.current = null;
+    retriedStreamIdRef.current = null;
+
+    if (!audioRef.current || !currentSong) {
+      revokeActiveBlobUrl();
+      if (audioRef.current && !currentSong) {
+        audioRef.current.pause();
+      }
+      return;
+    }
 
     let isCancelled = false;
-    retriedStreamIdRef.current = null;
 
     const resolveAndHandle = async () => {
       let targetSrc = "";
+      let createdBlobUrl: string | null = null;
+
       if (currentSong._isOffline || currentSong.id?.startsWith("local_")) {
         // For downloaded/local songs, try to load the blob from IndexedDB first
         const blob = await getOfflineBlob(currentSong.id);
         if (blob) {
-          targetSrc = URL.createObjectURL(blob);
+          createdBlobUrl = URL.createObjectURL(blob);
+          targetSrc = createdBlobUrl;
         } else {
           // Fallback to the known URL if fetching the blob failed
           const rawUrl = currentSong.downloadUrl?.[0]?.url || "";
@@ -252,7 +300,10 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({
         }
       }
 
-      if (isCancelled) return;
+      if (isCancelled) {
+        if (createdBlobUrl) URL.revokeObjectURL(createdBlobUrl);
+        return;
+      }
 
       // Safety net: decode any remaining HTML entities
       if (targetSrc && targetSrc.includes("&amp;")) {
@@ -260,17 +311,22 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({
       }
 
       if (!targetSrc) {
+        if (createdBlobUrl) URL.revokeObjectURL(createdBlobUrl);
         console.warn("[Player] No playable stream URL resolved for:", currentSong.id, currentSong.name);
         pause();
         return;
       }
+
+      if (activeBlobUrlRef.current && activeBlobUrlRef.current !== createdBlobUrl) {
+        URL.revokeObjectURL(activeBlobUrlRef.current);
+      }
+      activeBlobUrlRef.current = createdBlobUrl;
 
       // Only update src if it's actually different (avoid unnecessary reloads)
       if (audioRef.current!.src !== targetSrc) {
         // Mark that we're swapping src — the browser will fire a spurious
         // 'pause' event that must NOT update isPlaying or consume isRemoteActionRef.
         srcJustChangedRef.current = true;
-        // Safety net: clear the flag after 3s in case loadedmetadata never fires
         if (srcChangedTimerRef.current)
           clearTimeout(srcChangedTimerRef.current);
         srcChangedTimerRef.current = setTimeout(() => {
@@ -291,8 +347,6 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({
         }
         audioRef.current!.src = targetSrc;
       } else {
-        // Src didn't change — any pause() below is intentional, not spurious.
-        // Clear the flag so onPause can properly sync the pause event.
         srcJustChangedRef.current = false;
         if (srcChangedTimerRef.current) {
           clearTimeout(srcChangedTimerRef.current);
@@ -300,13 +354,14 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({
         }
       }
 
+      loadedSongIdRef.current = currentSong.id;
+
       // Check fresh store state to avoid closure staleness on rapid clicks
       const currentState = usePlayerStore.getState();
       if (
         currentState.isPlaying &&
         currentState.currentSong?.id === currentSong.id
       ) {
-        // We use catch() to handle "interrupted by new request" errors gracefully
         audioRef.current!.play().catch(() => {});
       } else {
         audioRef.current!.pause();
@@ -320,7 +375,20 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({
     return () => {
       isCancelled = true;
     };
-  }, [currentSong?.id, isPlaying]);
+  }, [currentSong?.id, clearPendingPlaybackTimers, revokeActiveBlobUrl, pause, updateCurrentSongMedia]);
+
+  // ── Separate Play / Pause Effect (never re-fetches sources or resets blobs) ─
+  useEffect(() => {
+    const audio = audioRef.current;
+    if (!audio || !currentSong) return;
+    if (loadedSongIdRef.current !== currentSong.id) return;
+
+    if (isPlaying) {
+      audio.play().catch(() => {});
+    } else {
+      audio.pause();
+    }
+  }, [isPlaying, currentSong?.id]);
 
   // ── Consolidated SoulLink Sync ────────────────────────────────────
   // Prevents infinite loops by checking isRemoteActionRef.
@@ -382,11 +450,10 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({
   useEffect(() => {
     if (currentSong) {
       updateMediaMetadata(currentSong, isPlaying);
-      updatePositionState(currentTime, duration);
     } else {
       clearMediaMetadata();
     }
-  }, [currentSong?.id, isPlaying, currentTime, duration]);
+  }, [currentSong?.id, isPlaying]);
 
   useEffect(() => {
     if (!isNative()) return;
@@ -431,7 +498,12 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({
             lastAutoplayFetchedRef.current = null;
             if (retriesLeft > 0) {
               console.warn("[Player] Autoplay pre-fetch failed, retrying in 2s...", err);
-              setTimeout(() => fetchWithRetry(retriesLeft - 1), 2000);
+              if (prefetchTimerRef.current) clearTimeout(prefetchTimerRef.current);
+              prefetchTimerRef.current = setTimeout(() => {
+                if (currentSongRef.current?.id === currentSong.id) {
+                  fetchWithRetry(retriesLeft - 1);
+                }
+              }, 2000);
             } else {
               console.warn("[Player] Autoplay pre-fetch failed after retry:", err);
             }
@@ -485,7 +557,10 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({
     }
     if (audioRef.current) {
       const dur = audioRef.current.duration;
-      if (dur && isFinite(dur)) setDuration(dur);
+      if (dur && isFinite(dur)) {
+        setDuration(dur);
+        updatePositionState(audioRef.current.currentTime || 0, dur);
+      }
     }
   };
 
@@ -524,10 +599,12 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({
         // Queue exhausted — fetch autoplay suggestions if enabled
         const { autoplay: ap, currentSong: song } = usePlayerStore.getState();
         if (ap && song && !song._isOffline && !song.id?.startsWith("local_")) {
+          const originSongId = song.id;
           toast("Finding similar songs...");
           const fetchWithRetry = (retriesLeft = 1) => {
-            getAutoplaySongs(song.id)
+            getAutoplaySongs(originSongId)
               .then((data) => {
+                if (currentSongRef.current?.id !== originSongId) return;
                 const songs: any[] = data?.songs ?? [];
                 if (!songs.length) { pause(); return; }
                 songs.forEach((s) => addLast(s));
@@ -537,9 +614,15 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({
                 else pause();
               })
               .catch((err) => {
+                if (currentSongRef.current?.id !== originSongId) return;
                 if (retriesLeft > 0) {
                   console.warn("[Player] Queue exhausted autoplay fetch failed, retrying in 2.5s...", err);
-                  setTimeout(() => fetchWithRetry(retriesLeft - 1), 2500);
+                  if (autoplayTimerRef.current) clearTimeout(autoplayTimerRef.current);
+                  autoplayTimerRef.current = setTimeout(() => {
+                    if (currentSongRef.current?.id === originSongId) {
+                      fetchWithRetry(retriesLeft - 1);
+                    }
+                  }, 2500);
                 } else {
                   console.error("[Player] Queue exhausted autoplay fetch failed after retry:", err);
                   toast.error("Couldn't load more songs — check your connection");
@@ -567,7 +650,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({
         analytics.track("song_pause", {
           song_id: currentSong.id,
           song_title: currentSong.name,
-          current_time: currentTime,
+          current_time: audio.currentTime,
         });
       }
     }
@@ -631,8 +714,18 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({
       song_id: failedSong?.id,
     });
     setIsPlaying(false);
-    // Auto-skip on error after 2s delay
-    setTimeout(() => {
+
+    // Do not cascade through online queues when offline or if the user switched tracks
+    const isOffline =
+      (typeof navigator !== "undefined" && !navigator.onLine) ||
+      useOfflineStore.getState().isOfflineMode;
+    if (isOffline && !failedSong?._isOffline) return;
+
+    const failedSongId = failedSong?.id;
+    if (errorTimerRef.current) clearTimeout(errorTimerRef.current);
+    // Auto-skip on error after 2s delay only if still on the failed track
+    errorTimerRef.current = setTimeout(() => {
+      if (currentSongRef.current?.id !== failedSongId) return;
       if (repeatMode !== "one") {
         const n = next(repeatMode);
         if (n) playSong(n);
@@ -640,19 +733,22 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({
     }, 2000);
   };
 
+  const contextValue = useMemo(
+    () => ({
+      audioRef: audioRef as React.RefObject<HTMLAudioElement>,
+      handleSeek,
+      duo: {
+        createSession: duo.createSession,
+        joinSession: duo.joinSession,
+        endSession: duo.endSession,
+        sendMessage: duo.sendMessage,
+      },
+    }),
+    [handleSeek, duo.createSession, duo.joinSession, duo.endSession, duo.sendMessage],
+  );
+
   return (
-    <PlayerContext.Provider
-      value={{
-        audioRef: audioRef as React.RefObject<HTMLAudioElement>,
-        handleSeek,
-        duo: {
-          createSession: duo.createSession,
-          joinSession: duo.joinSession,
-          endSession: duo.endSession,
-          sendMessage: duo.sendMessage,
-        },
-      }}
-    >
+    <PlayerContext.Provider value={contextValue}>
       {children}
       <audio
         ref={audioRef}

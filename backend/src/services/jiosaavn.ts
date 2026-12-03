@@ -242,7 +242,6 @@ async function fetchDirect(url: string, timeout = DIRECT_TIMEOUT): Promise<any> 
         Accept: "application/json, text/plain, */*",
       },
     });
-    clearTimeout(t);
     if (!res.ok) {
       if (res.status === 403 || res.status >= 500) {
         recordFailure("direct", `HTTP ${res.status}`);
@@ -262,9 +261,10 @@ async function fetchDirect(url: string, timeout = DIRECT_TIMEOUT): Promise<any> 
     recordSuccess("direct");
     return parsed;
   } catch (err: any) {
-    clearTimeout(t);
     recordFailure("direct", err?.name === "AbortError" ? "timeout" : (err?.message || "fetch error"));
     return null;
+  } finally {
+    clearTimeout(t);
   }
 }
 
@@ -316,7 +316,6 @@ async function fetchWithRetry(
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
         },
       });
-      clearTimeout(timer);
 
       if (res.status === 429) {
         const wait = isUserQuery ? 600 : 1200 * (i + 1);
@@ -334,9 +333,10 @@ async function fetchWithRetry(
 
       return await res.json();
     } catch (err: any) {
-      clearTimeout(timer);
       if (err?.name === "AbortError" && i < attempts - 1) continue;
       if (i === attempts - 1) throw err;
+    } finally {
+      clearTimeout(timer);
     }
   }
   return null;

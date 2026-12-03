@@ -273,11 +273,13 @@ router.post(
         if (process.env.RESEND_API_KEY) {
           const { Resend } = await import("resend");
           const resend = new Resend(process.env.RESEND_API_KEY);
-          await resend.emails.send({
-            from: process.env.FROM_EMAIL || "noreply@soulsync.app",
-            to: user.email,
-            subject: "Reset your SoulSync password",
-            html: `
+          let emailTimer: ReturnType<typeof setTimeout> | undefined;
+          await Promise.race([
+            resend.emails.send({
+              from: process.env.FROM_EMAIL || "noreply@soulsync.app",
+              to: user.email,
+              subject: "Reset your SoulSync password",
+              html: `
               <div style="font-family:sans-serif;max-width:480px;margin:auto;background:#0a0a0a;color:white;padding:32px;border-radius:16px">
                 <h2 style="color:#1db954">Reset your password</h2>
                 <p>Click the link below to reset your SoulSync password. It expires in 1 hour.</p>
@@ -285,12 +287,24 @@ router.post(
                 <p style="color:#666;font-size:12px">If you didn't request this, ignore this email.</p>
               </div>
             `,
+            }),
+            new Promise<never>((_resolve, reject) => {
+              emailTimer = setTimeout(
+                () => reject(new Error("Resend email timeout")),
+                8000,
+              );
+            }),
+          ]).finally(() => {
+            if (emailTimer) clearTimeout(emailTimer);
           });
         } else if (process.env.SMTP_HOST) {
           const nodemailer = await import("nodemailer");
           const transporter = nodemailer.default.createTransport({
             host: process.env.SMTP_HOST,
             port: parseInt(process.env.SMTP_PORT || "587"),
+            connectionTimeout: 5000,
+            greetingTimeout: 5000,
+            socketTimeout: 10000,
             auth: {
               user: process.env.SMTP_USER,
               pass: process.env.SMTP_PASS,
