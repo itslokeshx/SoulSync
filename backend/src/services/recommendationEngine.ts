@@ -951,78 +951,112 @@ export async function getTasteProfileBatch(
   limit: number = 36,
   userPrefs?: { languages?: string[] } | null,
   userId?: string,
+  preloadedContext?: {
+    likedSongs?: { songId: string; title: string; artist: string; albumArt: string; duration: number; downloadUrl: { quality: string; url: string }[] }[];
+    playlists?: { songs?: { songId: string; title: string; artist: string; albumArt: string; duration: number; downloadUrl: { quality: string; url: string }[] }[] }[];
+  },
 ): Promise<Song[]> {
-  const prefs = await resolveUserPrefs(userId, userPrefs);
-  const { languages: allowedLangs } = resolveLanguageFilter(prefs, tasteProfile);
+  const userObjId =
+    userId && userId !== "guest" && mongoose.Types.ObjectId.isValid(userId)
+      ? new mongoose.Types.ObjectId(userId)
+      : null;
 
-  const sessionState = await getActiveSessionContext(undefined, userId);
-  const recentlySurfaced1d = userId ? await getRecentlyRecommendedSongIds(userId, 1) : [];
+  // Run all independent DB/context reads concurrently
+  const [
+    prefs,
+    sessionState,
+    recentlySurfaced1d,
+    bucketRatios,
+    userDocRes,
+    playlistDocsRes,
+    recentHistory30dRes,
+  ] = await Promise.all([
+    resolveUserPrefs(userId, userPrefs),
+    getActiveSessionContext(undefined, userId),
+    userId ? getRecentlyRecommendedSongIds(userId, 1) : Promise.resolve([] as string[]),
+    getAdaptiveBucketRatios(userId),
+    userId && userId !== "guest" && !preloadedContext?.likedSongs
+      ? User.findById(userId).select("likedSongs").lean().catch(() => null)
+      : Promise.resolve(null),
+    userObjId && !preloadedContext?.playlists
+      ? Playlist.find({ userId: userObjId }).select("songs").lean().catch(() => [])
+      : Promise.resolve([]),
+    userObjId
+      ? ListeningHistory.find({
+          userId: userObjId,
+          playedAt: { $gte: new Date(Date.now() - 30 * 24 * 60 * 60 * 1000) },
+        })
+          .select("songId")
+          .lean()
+          .catch(() => [])
+      : Promise.resolve([]),
+  ]);
+
+  const { languages: allowedLangs } = resolveLanguageFilter(prefs, tasteProfile);
 
   // Build the recent-played set for "forgotten favorites" logic
   const recentlyPlayedIds = new Set<string>(recentlySurfaced1d);
-  let likedSongs: { songId: string; title: string; artist: string; albumArt: string; duration: number; downloadUrl: { quality: string; url: string }[] }[] = [];
-  let playlistSongs: { songId: string; title: string; artist: string; albumArt: string; duration: number; downloadUrl: { quality: string; url: string }[] }[] = [];
+  for (const h of recentHistory30dRes as { songId?: string }[]) {
+    if (h.songId) recentlyPlayedIds.add(h.songId);
+  }
 
-  // ── Collect data needed for all three buckets in parallel ──────
-  const excludeSetForDiscovery = new Set<string>([...excludeIds, ...recentlySurfaced1d]);
+  const likedSongs = (preloadedContext?.likedSongs ||
+    (userDocRes as any)?.likedSongs ||
+    []) as { songId: string; title: string; artist: string; albumArt: string; duration: number; downloadUrl: { quality: string; url: string }[] }[];
 
-  if (userId && userId !== "guest") {
-    const userObjId = new mongoose.Types.ObjectId(userId);
-
-    // Liked songs + recent history + playlist songs — all in parallel
-    const [userDoc, historyEntries, playlistDocs, recentHistory30d] = await Promise.allSettled([
-      User.findById(userId).select("likedSongs").lean(),
-      ListeningHistory.find({ userId: userObjId })
-        .sort({ playedAt: -1 })
-        .limit(100)
-        .select("songId")
-        .lean(),
-      Playlist.find({ userId: userObjId })
-        .select("songs")
-        .lean(),
-      // Last 30 days of play for "forgotten favorites" check
-      ListeningHistory.find({
-        userId: userObjId,
-        playedAt: { $gte: new Date(Date.now() - 30 * 24 * 60 * 60 * 1000) },
-      })
-        .select("songId")
-        .lean(),
-    ]);
-
-    if (userDoc.status === "fulfilled" && userDoc.value?.likedSongs) {
-      likedSongs = userDoc.value.likedSongs as typeof likedSongs;
-    }
-
-    // Build recent-30d set for forgotten favorites
-    if (recentHistory30d.status === "fulfilled") {
-      for (const h of recentHistory30d.value) {
-        if (h.songId) recentlyPlayedIds.add(h.songId);
-      }
-    }
-
-    // Collect playlist songs
-    if (playlistDocs.status === "fulfilled") {
-      for (const pl of playlistDocs.value) {
-        for (const s of (pl.songs || [])) {
-          playlistSongs.push(s as typeof playlistSongs[0]);
-        }
-      }
+  const playlistSongs: { songId: string; title: string; artist: string; albumArt: string; duration: number; downloadUrl: { quality: string; url: string }[] }[] = [];
+  const rawPlaylists = preloadedContext?.playlists || (playlistDocsRes as any[]) || [];
+  for (const pl of rawPlaylists) {
+    for (const s of pl.songs || []) {
+      playlistSongs.push(s);
     }
   }
 
+  const excludeSetForDiscovery = new Set<string>([...excludeIds, ...recentlySurfaced1d]);
   const adaptive = computeAdaptiveWeights(tasteProfile);
-  const bucketRatios = await getAdaptiveBucketRatios(userId);
-
   const discoveryLimit = Math.max(1, Math.round(limit * bucketRatios.discoveryRatio));
+  const forgottenLimit = Math.max(1, Math.round(limit * bucketRatios.forgottenRatio));
+  const playlistLimit = Math.max(1, limit - discoveryLimit - forgottenLimit);
 
-  const { candidates, candidateSourcesMap } = await generateCandidatePool(
-    tasteProfile,
-    sessionState,
-    allowedLangs,
-    excludeSetForDiscovery,
-    userId,
-    200,
-  );
+  // Prepare candidate IDs for Buckets 2 & 3 up front so they fetch IN PARALLEL with Bucket 1
+  const forgottenCandidateIds = likedSongs
+    .filter((l) => l.songId && !recentlyPlayedIds.has(l.songId))
+    .sort((a, b) => a.songId.localeCompare(b.songId))
+    .slice(0, forgottenLimit * 2)
+    .map((l) => l.songId);
+
+  const playlistCandidateIds = playlistSongs
+    .filter((s) => s.songId && !recentlyPlayedIds.has(s.songId))
+    .sort((a, b) => a.songId.localeCompare(b.songId))
+    .slice(0, playlistLimit * 2)
+    .map((s) => s.songId);
+
+  const allBucketIds = Array.from(new Set([...forgottenCandidateIds, ...playlistCandidateIds]));
+
+  const [{ candidates, candidateSourcesMap }, fetchedBucketSongs] = await Promise.all([
+    generateCandidatePool(
+      tasteProfile,
+      sessionState,
+      allowedLangs,
+      excludeSetForDiscovery,
+      userId,
+      200,
+      likedSongs,
+    ),
+    allBucketIds.length > 0
+      ? cache.getOrSet<Song[]>(
+          `rec:user_cuts:${userId || "guest"}:${allBucketIds.length}:${allBucketIds[0] || ""}:${allBucketIds[allBucketIds.length - 1] || ""}`,
+          300,
+          () => fetchSongsByIds(allBucketIds),
+          (songs) => Array.isArray(songs) && songs.length > 0,
+        )
+      : Promise.resolve([] as Song[]),
+  ]);
+
+  const bucketSongMap = new Map<string, Song>();
+  for (const s of fetchedBucketSongs) {
+    if (s?.id) bucketSongMap.set(s.id, s);
+  }
 
   const scoredCandidates = rankWithWeightedEngine(
     candidates,
@@ -1049,26 +1083,14 @@ export async function getTasteProfileBatch(
   // BUCKET 2 — FORGOTTEN FAVORITES (20% of limit)
   // Liked songs not played in the last 30 days.
   // ════════════════════════════════════════════════════════════════
-  const forgottenLimit = Math.max(1, Math.round(limit * bucketRatios.forgottenRatio));
   const forgottenFavorites: Song[] = [];
-
-  if (likedSongs.length > 0) {
-    const forgotten = likedSongs
-      .filter((l) => l.songId && !recentlyPlayedIds.has(l.songId) && !usedIds.has(l.songId))
-      .sort((a, b) => a.songId.localeCompare(b.songId))
-      .slice(0, forgottenLimit * 3);
-
-    const fetched = await Promise.allSettled(
-      forgotten.slice(0, forgottenLimit * 2).map((l) => fetchSongById(l.songId))
-    );
-
-    for (const res of fetched) {
-      if (res.status === "fulfilled" && res.value && !usedIds.has(res.value.id)) {
-        if (allowedLangs.length === 0 || filterByLanguages([res.value], allowedLangs).length > 0) {
-          forgottenFavorites.push({ ...res.value, reason: "Liked · A while back" } as Song);
-          usedIds.add(res.value.id);
-          if (forgottenFavorites.length >= forgottenLimit) break;
-        }
+  for (const id of forgottenCandidateIds) {
+    const song = bucketSongMap.get(id);
+    if (song && !usedIds.has(song.id)) {
+      if (allowedLangs.length === 0 || filterByLanguages([song], allowedLangs).length > 0) {
+        forgottenFavorites.push({ ...song, reason: "Liked · A while back" } as Song);
+        usedIds.add(song.id);
+        if (forgottenFavorites.length >= forgottenLimit) break;
       }
     }
   }
@@ -1077,26 +1099,14 @@ export async function getTasteProfileBatch(
   // BUCKET 3 — PLAYLIST DEEP CUTS (10% of limit)
   // Songs from user's own playlists not heard recently.
   // ════════════════════════════════════════════════════════════════
-  const playlistLimit = Math.max(1, limit - discoveryLimit - forgottenLimit);
   const playlistDeepCuts: Song[] = [];
-
-  if (playlistSongs.length > 0) {
-    const freshPlaylistSongs = playlistSongs
-      .filter((s) => s.songId && !recentlyPlayedIds.has(s.songId) && !usedIds.has(s.songId))
-      .sort((a, b) => a.songId.localeCompare(b.songId))
-      .slice(0, playlistLimit * 3);
-
-    const fetched = await Promise.allSettled(
-      freshPlaylistSongs.slice(0, playlistLimit * 2).map((s) => fetchSongById(s.songId))
-    );
-
-    for (const res of fetched) {
-      if (res.status === "fulfilled" && res.value && !usedIds.has(res.value.id)) {
-        if (allowedLangs.length === 0 || filterByLanguages([res.value], allowedLangs).length > 0) {
-          playlistDeepCuts.push({ ...res.value, reason: "From your playlist" } as Song);
-          usedIds.add(res.value.id);
-          if (playlistDeepCuts.length >= playlistLimit) break;
-        }
+  for (const id of playlistCandidateIds) {
+    const song = bucketSongMap.get(id);
+    if (song && !usedIds.has(song.id)) {
+      if (allowedLangs.length === 0 || filterByLanguages([song], allowedLangs).length > 0) {
+        playlistDeepCuts.push({ ...song, reason: "From your playlist" } as Song);
+        usedIds.add(song.id);
+        if (playlistDeepCuts.length >= playlistLimit) break;
       }
     }
   }
@@ -1196,69 +1206,74 @@ const LANGUAGE_PLAYLIST_MAP: Record<string, string[]> = {
 };
 
 async function fetchCuratedNewReleases(lang: string): Promise<Song[]> {
-  const currentYear = new Date().getFullYear();
-  const searchTerms = LANGUAGE_PLAYLIST_MAP[lang.toLowerCase()] || [
-    `latest ${lang}`,
-    `new releases ${lang}`,
-    `trending ${lang} hits`,
-  ];
+  const normalizedLang = lang.toLowerCase().trim();
+  return cache.getOrSet<Song[]>(
+    `rec:curated_new:${normalizedLang}`,
+    1800,
+    async () => {
+      const currentYear = new Date().getFullYear();
+      const searchTerms = (LANGUAGE_PLAYLIST_MAP[normalizedLang] || [
+        `latest ${lang}`,
+        `new releases ${lang}`,
+        `trending ${lang} hits`,
+      ]).slice(0, 3);
 
-  const candidates: Song[] = [];
-  const seen = new Set<string>();
+      const searchQueries = [
+        `new ${lang} songs ${currentYear}`,
+        `latest ${lang} hits ${currentYear}`,
+        `trending ${lang} releases ${currentYear}`,
+      ];
 
-  const addSongs = (songs: Song[]) => {
-    for (const s of songs) {
-      if (s?.id && !seen.has(s.id)) {
-        seen.add(s.id);
-        candidates.push(s);
-      }
-    }
-  };
+      const candidates: Song[] = [];
+      const seen = new Set<string>();
 
-  try {
-    const playlistsResults = await Promise.allSettled(
-      searchTerms.map((term) => searchPlaylists(term, 2))
-    );
-
-    const playlistIds: string[] = [];
-    for (const res of playlistsResults) {
-      if (res.status === "fulfilled" && Array.isArray(res.value)) {
-        for (const playlist of res.value) {
-          if (playlist?.id) playlistIds.push(playlist.id);
+      const addSongs = (songs: Song[]) => {
+        for (const s of songs) {
+          if (s?.id && !seen.has(s.id)) {
+            seen.add(s.id);
+            candidates.push(s);
+          }
         }
-      }
-    }
+      };
 
-    if (playlistIds.length > 0) {
-      const songsResults = await Promise.allSettled(
-        playlistIds.map((id) => getPlaylistSongs(id))
-      );
-      for (const res of songsResults) {
+      // Run playlist discovery and direct new-release song searches in parallel
+      const [playlistsResults, searchResults] = await Promise.all([
+        Promise.allSettled(searchTerms.map((term) => searchPlaylists(term, 2))).catch(() => []),
+        Promise.allSettled(searchQueries.map((query) => searchSongs(query, 25))).catch(() => []),
+      ]);
+
+      const playlistIdSet = new Set<string>();
+      for (const res of playlistsResults) {
+        if (res.status === "fulfilled" && Array.isArray(res.value)) {
+          for (const playlist of res.value) {
+            if (playlist?.id) playlistIdSet.add(playlist.id);
+            if (playlistIdSet.size >= 4) break;
+          }
+        }
+        if (playlistIdSet.size >= 4) break;
+      }
+
+      for (const res of searchResults) {
         if (res.status === "fulfilled" && Array.isArray(res.value) && res.value.length > 0) {
           addSongs(normalizeSongsToCanonical(res.value));
         }
       }
-    }
-  } catch {}
 
-  const searchQueries = [
-    `new ${lang} songs ${currentYear}`,
-    `latest ${lang} hits ${currentYear}`,
-    `trending ${lang} releases ${currentYear}`,
-  ];
-
-  try {
-    const searchResults = await Promise.allSettled(
-      searchQueries.map((query) => searchSongs(query, 35))
-    );
-    for (const res of searchResults) {
-      if (res.status === "fulfilled" && Array.isArray(res.value) && res.value.length > 0) {
-        addSongs(normalizeSongsToCanonical(res.value));
+      if (playlistIdSet.size > 0) {
+        const songsResults = await Promise.allSettled(
+          Array.from(playlistIdSet).map((id) => getPlaylistSongs(id)),
+        ).catch(() => []);
+        for (const res of songsResults) {
+          if (res.status === "fulfilled" && Array.isArray(res.value) && res.value.length > 0) {
+            addSongs(normalizeSongsToCanonical(res.value));
+          }
+        }
       }
-    }
-  } catch {}
 
-  return candidates;
+      return candidates;
+    },
+    (songs) => Array.isArray(songs) && songs.length > 0,
+  );
 }
 
 function isCompilationReRelease(song: Song): boolean {
@@ -1325,159 +1340,172 @@ export async function getIndustryNewReleases(
   limit: number = 30,
 ): Promise<Song[]> {
   const targetLangs = langs.length > 0 ? langs : ["hindi"];
+  const langKey = targetLangs.map((l) => l.toLowerCase().trim()).sort().join(",");
 
-  const fetchResults = await Promise.allSettled(
-    targetLangs.map((l) => fetchCuratedNewReleases(l))
+  return cache.getOrSet<Song[]>(
+    `rec:industry_new:${langKey}:${limit}`,
+    1800,
+    async () => {
+      const fetchResults = await Promise.allSettled(
+        targetLangs.map((l) => fetchCuratedNewReleases(l)),
+      );
+
+      const songLists: Song[][] = fetchResults
+        .filter((res): res is PromiseFulfilledResult<Song[]> => res.status === "fulfilled")
+        .map((res) => res.value);
+
+      const candidates: Song[] = [];
+      const seen = new Set<string>();
+      const maxLen = Math.max(...songLists.map((l) => l.length), 0);
+
+      for (let i = 0; i < maxLen; i++) {
+        for (const list of songLists) {
+          if (i < list.length) {
+            const s = list[i];
+            if (s && s.id && !seen.has(s.id)) {
+              seen.add(s.id);
+              candidates.push(s);
+            }
+          }
+        }
+      }
+
+      let enrichedSongs: Song[] = [];
+      try {
+        const enrichCap = Math.max(limit * 2, 60);
+        const idsToEnrich = candidates
+          .filter((c) => !c.releaseDate || !c.playCount)
+          .slice(0, enrichCap)
+          .map((s) => s.id);
+
+        if (idsToEnrich.length > 0) {
+          const rawEnriched = await getSongsDetailsBatch(idsToEnrich);
+          const normalizedEnriched = normalizeSongsToCanonical(rawEnriched);
+          const enrichedMap = new Map<string, Song>();
+          for (const s of normalizedEnriched) {
+            if (s?.id) enrichedMap.set(s.id, s);
+          }
+          enrichedSongs = candidates.map((c) => enrichedMap.get(c.id) || c);
+        } else {
+          enrichedSongs = candidates;
+        }
+      } catch {
+        enrichedSongs = candidates;
+      }
+
+      const nonCompilationSongs = enrichedSongs.filter((song) => !isCompilationReRelease(song));
+      const officialSongs = nonCompilationSongs.filter((song) => isOfficialRelease(song));
+      const targetPool = officialSongs.length >= 10 ? officialSongs : nonCompilationSongs;
+      const today = new Date();
+
+      const scored = targetPool.map((song) => {
+        let score = 0;
+        const title = (song.name || "").toLowerCase();
+        score += popularityScore(song.playCount);
+
+        const artistStr = (song.primaryArtists || "").toLowerCase();
+        let hasTopArtist = false;
+        for (const topArt of POPULAR_ARTISTS) {
+          if (artistStr.includes(topArt)) {
+            hasTopArtist = true;
+            break;
+          }
+        }
+
+        if (hasTopArtist) {
+          score += 120;
+        } else {
+          if (song.playCount < 1_500_000) {
+            score -= 150;
+          } else if (song.playCount < 5_000_000) {
+            score -= 60;
+          }
+        }
+
+        score += coverPenalty(title) * 0.5;
+        if (!song.streamUrl) score -= 30;
+
+        let isWithin30Days = false;
+        let isWithin90Days = false;
+
+        if (song.releaseDate) {
+          const rDate = new Date(song.releaseDate);
+          if (!isNaN(rDate.getTime())) {
+            const diffTime = today.getTime() - rDate.getTime();
+            const diffDays = diffTime / (1000 * 60 * 60 * 24);
+
+            if (diffDays >= -1 && diffDays <= 30) {
+              isWithin30Days = true;
+              score += 150;
+            } else if (diffDays >= -1 && diffDays <= 90) {
+              isWithin90Days = true;
+              score += 60;
+            }
+          }
+        }
+
+        const currentYear = today.getFullYear();
+        if (song.year === String(currentYear)) {
+          score += 20;
+        } else if (song.year === String(currentYear - 1)) {
+          score += 5;
+        } else {
+          score -= 80;
+        }
+
+        return {
+          ...song,
+          _recScore: score,
+          _isWithin30Days: isWithin30Days,
+          _isWithin90Days: isWithin90Days,
+        };
+      });
+
+      scored.sort((a, b) => (b._recScore ?? 0) - (a._recScore ?? 0));
+
+      // Diversity Filter: Max 2 songs per album/soundtrack to prevent a single movie/album from dominating
+      const diverseScored: typeof scored = [];
+      const albumMap = new Map<string, number>();
+
+      for (const item of scored) {
+        const albKey = (item.album || item.name || "").toLowerCase().replace(/[^a-z0-9]/g, "");
+        const count = albumMap.get(albKey) || 0;
+        if (count < 2) {
+          albumMap.set(albKey, count + 1);
+          diverseScored.push(item);
+        }
+      }
+
+      let finalSongs = diverseScored.filter((s) => s._isWithin30Days);
+
+      if (finalSongs.length < limit) {
+        const extra90 = diverseScored.filter((s) => s._isWithin90Days && !finalSongs.some((f) => f.id === s.id));
+        finalSongs = [...finalSongs, ...extra90];
+      }
+
+      if (finalSongs.length < limit) {
+        const currentYearStr = String(today.getFullYear());
+        const extraCurrentYear = scored.filter((s) => s.year === currentYearStr && !finalSongs.some((f) => f.id === s.id));
+        finalSongs = [...finalSongs, ...extraCurrentYear];
+      }
+
+      if (finalSongs.length < limit) {
+        const remaining = scored.filter((s) => !finalSongs.some((f) => f.id === s.id));
+        finalSongs = [...finalSongs, ...remaining];
+      }
+
+      const selected = finalSongs.slice(0, limit);
+
+      return selected.map((s) => {
+        const clean = { ...s };
+        delete (clean as any)._recScore;
+        delete (clean as any)._isWithin30Days;
+        delete (clean as any)._isWithin90Days;
+        return clean;
+      });
+    },
+    (songs) => Array.isArray(songs) && songs.length > 0,
   );
-
-  const songLists: Song[][] = fetchResults
-    .filter((res): res is PromiseFulfilledResult<Song[]> => res.status === "fulfilled")
-    .map((res) => res.value);
-
-  const candidates: Song[] = [];
-  const seen = new Set<string>();
-  const maxLen = Math.max(...songLists.map((l) => l.length), 0);
-
-  for (let i = 0; i < maxLen; i++) {
-    for (const list of songLists) {
-      if (i < list.length) {
-        const s = list[i];
-        if (s && s.id && !seen.has(s.id)) {
-          seen.add(s.id);
-          candidates.push(s);
-        }
-      }
-    }
-  }
-
-  let enrichedSongs: Song[] = [];
-  try {
-    const candidateIds = candidates.map((s) => s.id);
-    if (candidateIds.length > 0) {
-      const rawEnriched = await getSongsDetailsBatch(candidateIds);
-      const normalizedEnriched = normalizeSongsToCanonical(rawEnriched);
-      const enrichedMap = new Map<string, Song>();
-      for (const s of normalizedEnriched) {
-        if (s?.id) enrichedMap.set(s.id, s);
-      }
-      enrichedSongs = candidates.map((c) => enrichedMap.get(c.id) || c);
-    } else {
-      enrichedSongs = candidates;
-    }
-  } catch {
-    enrichedSongs = candidates;
-  }
-
-  const nonCompilationSongs = enrichedSongs.filter((song) => !isCompilationReRelease(song));
-  const officialSongs = nonCompilationSongs.filter((song) => isOfficialRelease(song));
-  const targetPool = officialSongs.length >= 10 ? officialSongs : nonCompilationSongs;
-  const today = new Date();
-
-  const scored = targetPool.map((song) => {
-    let score = 0;
-    const title = (song.name || "").toLowerCase();
-    score += popularityScore(song.playCount);
-
-    const artistStr = (song.primaryArtists || "").toLowerCase();
-    let hasTopArtist = false;
-    for (const topArt of POPULAR_ARTISTS) {
-      if (artistStr.includes(topArt)) {
-        hasTopArtist = true;
-        break;
-      }
-    }
-
-    if (hasTopArtist) {
-      score += 120;
-    } else {
-      if (song.playCount < 1_500_000) {
-        score -= 150;
-      } else if (song.playCount < 5_000_000) {
-        score -= 60;
-      }
-    }
-    
-    score += coverPenalty(title) * 0.5;
-    if (!song.streamUrl) score -= 30;
-
-    let isWithin30Days = false;
-    let isWithin90Days = false;
-
-    if (song.releaseDate) {
-      const rDate = new Date(song.releaseDate);
-      if (!isNaN(rDate.getTime())) {
-        const diffTime = today.getTime() - rDate.getTime();
-        const diffDays = diffTime / (1000 * 60 * 60 * 24);
-        
-        if (diffDays >= -1 && diffDays <= 30) {
-          isWithin30Days = true;
-          score += 150;
-        } else if (diffDays >= -1 && diffDays <= 90) {
-          isWithin90Days = true;
-          score += 60;
-        }
-      }
-    }
-
-    const currentYear = today.getFullYear();
-    if (song.year === String(currentYear)) {
-      score += 20;
-    } else if (song.year === String(currentYear - 1)) {
-      score += 5;
-    } else {
-      score -= 80;
-    }
-
-    return { 
-      ...song, 
-      _recScore: score, 
-      _isWithin30Days: isWithin30Days, 
-      _isWithin90Days: isWithin90Days 
-    };
-  });
-
-  scored.sort((a, b) => (b._recScore ?? 0) - (a._recScore ?? 0));
-
-  // Diversity Filter: Max 2 songs per album/soundtrack to prevent a single movie/album from dominating
-  const diverseScored: typeof scored = [];
-  const albumMap = new Map<string, number>();
-
-  for (const item of scored) {
-    const albKey = (item.album || item.name || "").toLowerCase().replace(/[^a-z0-9]/g, "");
-    const count = albumMap.get(albKey) || 0;
-    if (count < 2) {
-      albumMap.set(albKey, count + 1);
-      diverseScored.push(item);
-    }
-  }
-
-  let finalSongs = diverseScored.filter((s) => s._isWithin30Days);
-
-  if (finalSongs.length < limit) {
-    const extra90 = diverseScored.filter((s) => s._isWithin90Days && !finalSongs.some((f) => f.id === s.id));
-    finalSongs = [...finalSongs, ...extra90];
-  }
-
-  if (finalSongs.length < limit) {
-    const currentYearStr = String(today.getFullYear());
-    const extraCurrentYear = scored.filter((s) => s.year === currentYearStr && !finalSongs.some((f) => f.id === s.id));
-    finalSongs = [...finalSongs, ...extraCurrentYear];
-  }
-
-  if (finalSongs.length < limit) {
-    const remaining = scored.filter((s) => !finalSongs.some((f) => f.id === s.id));
-    finalSongs = [...finalSongs, ...remaining];
-  }
-
-  const selected = finalSongs.slice(0, limit);
-
-  return selected.map((s) => {
-    const clean = { ...s };
-    delete (clean as any)._recScore;
-    delete (clean as any)._isWithin30Days;
-    delete (clean as any)._isWithin90Days;
-    return clean;
-  });
 }
 
 export async function generateNewMusicMix(

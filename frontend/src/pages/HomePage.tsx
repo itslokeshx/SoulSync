@@ -875,7 +875,7 @@ export const HomePage = () => {
 
 
   const newReleasesList = normalizedNewReleases.slice(0, 24);
-  const isLoading = authLoading || dashboardLoading;
+  const isLoading = (authLoading || dashboardLoading) && !dashboard;
 
   const handleShuffle = () => {
     if (!quickPicks.length) return;

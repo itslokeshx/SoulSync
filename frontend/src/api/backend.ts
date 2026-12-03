@@ -253,7 +253,6 @@ export async function resetPassword(
 }
 
 export async function getMe(): Promise<User | null> {
-  await ensureBackendAwake();
   try {
     const { data } = await api.get("/api/auth/me", { timeout: 45000 });
     return data.user;

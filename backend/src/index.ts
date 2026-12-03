@@ -278,6 +278,15 @@ async function start() {
     // Start keep-alive after server boots
     startKeepAlive();
 
+    // Non-blocking light pre-warm of guest dashboard & chart releases after startup
+    const guestWarmTimer = setTimeout(() => {
+      if (isShuttingDown) return;
+      import("./services/dashboardEngine.js")
+        .then(({ buildDashboard }) => buildDashboard("guest", "there"))
+        .catch(() => {});
+    }, 1500);
+    guestWarmTimer.unref?.();
+
     // Opt-in search cache warm-up so cold boots stay lightweight on free-tier hosts
     if (process.env.ENABLE_CACHE_WARM === "true") {
       const WARM_QUERIES = [

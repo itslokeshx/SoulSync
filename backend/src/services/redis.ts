@@ -56,17 +56,9 @@ async function redisRequest(command: string[]): Promise<unknown> {
   }
 }
 
-export async function redisGet(key: string): Promise<string | null> {
-  if (useRedis) {
-    try {
-      const result = await redisRequest(["GET", key]);
-      return result as string | null;
-    } catch (err) {
-      console.error(`[Redis Error] GET failed for key "${key}":`, err);
-      // Fallback to memory
-    }
-  }
+const L1_MAX_TTL_MS = 60_000;
 
+function getMemoryEntry(key: string): string | null {
   const entry = memoryStore.get(key);
   if (!entry) return null;
   if (entry.expiresAt && Date.now() > entry.expiresAt) {
@@ -76,11 +68,39 @@ export async function redisGet(key: string): Promise<string | null> {
   return entry.value;
 }
 
+export async function redisGet(key: string): Promise<string | null> {
+  // Always check L1 in-process cache first for sub-millisecond reads
+  const localHit = getMemoryEntry(key);
+  if (localHit !== null) return localHit;
+
+  if (useRedis) {
+    try {
+      const result = (await redisRequest(["GET", key])) as string | null;
+      if (result !== null && result !== undefined) {
+        setMemoryEntry(key, result, Date.now() + L1_MAX_TTL_MS);
+      }
+      return result;
+    } catch (err) {
+      console.error(`[Redis Error] GET failed for key "${key}":`, err);
+      // Fallback to memory (already checked above)
+    }
+  }
+
+  return null;
+}
+
 export async function redisSet(
   key: string,
   value: string,
   ttlSeconds?: number,
 ): Promise<void> {
+  // Mirror write into L1 memory so subsequent reads on this instance are sub-ms
+  const memoryTtlMs = ttlSeconds ? ttlSeconds * 1000 : null;
+  const l1ExpiresAt = useRedis
+    ? Date.now() + (memoryTtlMs ? Math.min(memoryTtlMs, L1_MAX_TTL_MS) : L1_MAX_TTL_MS)
+    : (memoryTtlMs ? Date.now() + memoryTtlMs : null);
+  setMemoryEntry(key, value, l1ExpiresAt);
+
   if (useRedis) {
     try {
       const cmd = ttlSeconds
@@ -90,28 +110,20 @@ export async function redisSet(
       return;
     } catch (err) {
       console.error(`[Redis Error] SET failed for key "${key}":`, err);
-      // Fallback to memory
     }
   }
-
-  setMemoryEntry(
-    key,
-    value,
-    ttlSeconds ? Date.now() + ttlSeconds * 1000 : null,
-  );
 }
 
 export async function redisDel(key: string): Promise<void> {
+  memoryStore.delete(key);
   if (useRedis) {
     try {
       await redisRequest(["DEL", key]);
       return;
     } catch (err) {
       console.error(`[Redis Error] DEL failed for key "${key}":`, err);
-      // Fallback
     }
   }
-  memoryStore.delete(key);
 }
 
 export async function redisIncr(key: string): Promise<number> {

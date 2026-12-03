@@ -6,15 +6,52 @@ import { normalizeSongs } from "../utils/normalizeSong";
 import { getRecentlyPlayedFromStorage } from "../utils/recentHistory";
 import { filterByPreferredLanguages } from "../utils/languageFilter";
 
-const CACHE_TTL = 30_000; // 30 seconds
+const CACHE_FRESH_TTL = 45_000; // 45s skip network refetch completely
+const CACHE_STALE_MAX_AGE = 24 * 60 * 60 * 1000; // 24h persistent SWR fallback
 const REFETCH_COOLDOWN = 15_000; // 15 seconds
+
+function readCachedDashboard(key: string): any | null {
+  try {
+    const raw = localStorage.getItem(key) || sessionStorage.getItem(key);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object") return null;
+    const age = Date.now() - (parsed.generatedAt || 0);
+    if (age >= 0 && age < CACHE_STALE_MAX_AGE) {
+      return parsed;
+    }
+  } catch {}
+  return null;
+}
+
+function writeCachedDashboard(key: string, data: any): void {
+  const serialized = JSON.stringify(data);
+  try {
+    localStorage.setItem(key, serialized);
+  } catch {
+    // Evict older dashboard snapshots if quota is tight
+    try {
+      for (let i = localStorage.length - 1; i >= 0; i--) {
+        const k = localStorage.key(i);
+        if (k && k.startsWith("ss_dashboard_") && k !== key) {
+          localStorage.removeItem(k);
+        }
+      }
+      localStorage.setItem(key, serialized);
+    } catch {}
+  }
+}
 
 export function useDashboard(onPlay: (song: any, queue?: any[]) => void) {
   const { user, isLoading: authLoading } = useAuth();
   const { data: mixSet, isLoading: mixesLoading } = useMixes();
 
-  const [dashboard, setDashboard] = useState<any>(null);
-  const [loading, setLoading] = useState(true);
+  const userId = user?._id;
+  const langsKey = (user?.preferences?.languages || []).slice().sort().join(",");
+  const cacheKey = `ss_dashboard_v2_${userId || "guest"}_${langsKey || "default"}`;
+
+  const [dashboard, setDashboard] = useState<any>(() => readCachedDashboard(cacheKey));
+  const [loading, setLoading] = useState<boolean>(() => !readCachedDashboard(cacheKey));
   const [error, setError] = useState(false);
 
   const [localRecents, setLocalRecents] = useState<any[]>(() =>
@@ -24,47 +61,43 @@ export function useDashboard(onPlay: (song: any, queue?: any[]) => void) {
   const fetched = useRef(false);
   const fetchingRef = useRef(false);
   const lastFetchedAt = useRef(0);
+  const dashboardRef = useRef<any>(dashboard);
+  dashboardRef.current = dashboard;
 
-  const userId = user?._id;
-  const langsKey = (user?.preferences?.languages || []).sort().join(",");
-  const cacheKey = `ss_dashboard_${userId || "guest"}_${langsKey || "default"}`;
-
-  const fetchDashboard = useCallback(async () => {
+  const fetchDashboard = useCallback(async (forceRevalidate = false) => {
     if (fetchingRef.current) return;
     fetchingRef.current = true;
     try {
-      // Check session cache for guest users only (auth users get fresh recs on every refresh)
-      try {
-        if (!userId) {
-          const cached = sessionStorage.getItem(cacheKey);
-          if (cached) {
-            const parsed = JSON.parse(cached);
-            if (Date.now() - parsed.generatedAt < CACHE_TTL) {
-              setDashboard(parsed);
-              setLoading(false);
-              return;
-            }
-          }
+      // Serve persisted SWR cache immediately so Home renders in 0ms
+      const cached = readCachedDashboard(cacheKey);
+      if (cached) {
+        setDashboard(cached);
+        setLoading(false);
+        setError(false);
+        if (!forceRevalidate && Date.now() - (cached.generatedAt || 0) < CACHE_FRESH_TTL) {
+          return;
         }
-      } catch {}
+      }
 
       try {
         const data = userId ? await getDashboard() : await getGuestDashboard();
         setDashboard(data);
         setError(false);
         lastFetchedAt.current = Date.now();
-        sessionStorage.setItem(cacheKey, JSON.stringify(data));
+        writeCachedDashboard(cacheKey, data);
       } catch (err) {
         console.error("Dashboard load error:", err);
         if (userId) {
           try {
             const guestData = await getGuestDashboard();
-            setDashboard(guestData);
+            setDashboard((prev: any) => prev || guestData);
             setError(false);
             return;
           } catch {}
         }
-        setError(true);
+        if (!dashboardRef.current) {
+          setError(true);
+        }
       } finally {
         setLoading(false);
       }
@@ -76,15 +109,9 @@ export function useDashboard(onPlay: (song: any, queue?: any[]) => void) {
   useEffect(() => {
     const handleRecentsUpdated = () => {
       setLocalRecents(getRecentlyPlayedFromStorage());
-      try {
-        for (let i = sessionStorage.length - 1; i >= 0; i--) {
-          const k = sessionStorage.key(i);
-          if (k?.startsWith("ss_dashboard")) sessionStorage.removeItem(k);
-        }
-      } catch {}
       if (userId) {
         fetched.current = false;
-        fetchDashboard();
+        fetchDashboard(true);
       }
     };
     window.addEventListener("soulsync:recently_played_updated", handleRecentsUpdated);
@@ -97,46 +124,45 @@ export function useDashboard(onPlay: (song: any, queue?: any[]) => void) {
 
   useEffect(() => {
     fetched.current = false;
-  }, [userId, langsKey]);
+    const cached = readCachedDashboard(cacheKey);
+    if (cached) {
+      setDashboard(cached);
+      setLoading(false);
+      setError(false);
+    }
+  }, [cacheKey]);
 
   useEffect(() => {
-    // If a web token is stored, wait for auth check to finish to avoid double fetches.
-    // If no token exists, we fetch the guest dashboard immediately.
+    // Wait for auth only when no cached user is available yet and a web token exists
     const hasWebToken = typeof window !== "undefined" && !!localStorage.getItem("auth_token_web");
-    if (authLoading && hasWebToken) return;
+    if (authLoading && hasWebToken && !userId) return;
 
     if (fetched.current) return;
     fetched.current = true;
     fetchDashboard();
-  }, [fetchDashboard, authLoading]);
+  }, [fetchDashboard, authLoading, userId]);
 
   // Tab focus re-fetch
   useEffect(() => {
     const onVisible = () => {
       if (document.visibilityState !== "visible") return;
       if (Date.now() - lastFetchedAt.current < REFETCH_COOLDOWN) return;
-      try {
-        sessionStorage.removeItem(cacheKey);
-      } catch {}
       fetched.current = false;
-      fetchDashboard();
+      fetchDashboard(true);
     };
     document.addEventListener("visibilitychange", onVisible);
     return () => document.removeEventListener("visibilitychange", onVisible);
-  }, [cacheKey, fetchDashboard]);
+  }, [fetchDashboard]);
 
   // Online status re-fetch
   useEffect(() => {
     const onOnline = () => {
-      try {
-        sessionStorage.removeItem(cacheKey);
-      } catch {}
       fetched.current = false;
-      fetchDashboard();
+      fetchDashboard(true);
     };
     window.addEventListener("soulsync:online", onOnline);
     return () => window.removeEventListener("soulsync:online", onOnline);
-  }, [cacheKey, fetchDashboard]);
+  }, [fetchDashboard]);
 
   // Endless Autoplay on Click
   const handleHomeSongClick = useCallback(async (song: any, overrideQueue?: any[]) => {
@@ -387,6 +413,8 @@ export function useDashboard(onPlay: (song: any, queue?: any[]) => void) {
     userLangs,
   ]);
 
+  const refetch = useCallback(() => fetchDashboard(true), [fetchDashboard]);
+
   return {
     loading,
     authLoading,
@@ -412,6 +440,6 @@ export function useDashboard(onPlay: (song: any, queue?: any[]) => void) {
     handleHomeSongClick,
     mixSet,
     user,
-    refetch: fetchDashboard,
+    refetch,
   };
 }

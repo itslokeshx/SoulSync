@@ -38,35 +38,94 @@ const AuthContext = createContext<AuthContextType>({
   updateUser: () => {},
 });
 
+const CACHED_USER_KEY = "ss_cached_user_v1";
+
+function readCachedUser(): User | null {
+  try {
+    if (typeof window === "undefined") return null;
+    const raw = localStorage.getItem(CACHED_USER_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as User;
+    return parsed && parsed._id ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeCachedUser(u: User | null): void {
+  try {
+    if (typeof window === "undefined") return;
+    if (u && u._id) {
+      localStorage.setItem(CACHED_USER_KEY, JSON.stringify(u));
+    } else {
+      localStorage.removeItem(CACHED_USER_KEY);
+    }
+  } catch {}
+}
+
+function clearSessionCaches(): void {
+  try {
+    localStorage.removeItem(CACHED_USER_KEY);
+    localStorage.removeItem("ss_liked");
+    for (let i = localStorage.length - 1; i >= 0; i--) {
+      const key = localStorage.key(i);
+      if (key && (key.startsWith("ss_dashboard") || key.startsWith("ss_dailymix"))) {
+        localStorage.removeItem(key);
+      }
+    }
+    for (let i = sessionStorage.length - 1; i >= 0; i--) {
+      const key = sessionStorage.key(i);
+      if (key && key.startsWith("ss_dashboard")) {
+        sessionStorage.removeItem(key);
+      }
+    }
+    clearLocalRecentlyPlayed();
+  } catch {}
+}
+
 export function AuthProvider({ children }: { children: React.ReactNode }) {
-  const [user, setUser] = useState<User | null>(null);
-  const [isLoading, setIsLoading] = useState(true);
+  const [user, setUser] = useState<User | null>(() => readCachedUser());
+  const [isLoading, setIsLoading] = useState<boolean>(() => !readCachedUser());
 
   // Check existing session on mount (load native token first)
   useEffect(() => {
+    let active = true;
     async function init() {
+      const hadCachedUser = !!readCachedUser();
       try {
         await loadNativeToken();
         const u = await api.getMe();
-        setUser(u);
+        if (!active) return;
         if (u) {
+          setUser(u);
+          writeCachedUser(u);
           analytics.setUserId(u._id);
           analytics.setUserProperty("login_type", u.googleId ? "google" : "email");
+        } else if (typeof navigator === "undefined" || navigator.onLine !== false) {
+          if (hadCachedUser && !api.getNativeToken()) {
+            // Token cleared (401) or missing session
+            setUser(null);
+            clearSessionCaches();
+          } else if (!hadCachedUser) {
+            setUser(null);
+          }
         }
       } catch {
-        setUser(null);
+        if (!hadCachedUser && active) setUser(null);
       } finally {
-        setIsLoading(false);
+        if (active) setIsLoading(false);
       }
     }
     init();
 
     const handleUnauthorized = () => {
       setUser(null);
+      clearSessionCaches();
       analytics.setUserId(null);
     };
     window.addEventListener("soulsync:unauthorized", handleUnauthorized);
     return () => {
+      active = false;
       window.removeEventListener("soulsync:unauthorized", handleUnauthorized);
     };
   }, []);
@@ -75,6 +134,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     const { user: loggedInUser, isNewUser } =
       await api.loginWithGoogle(googleCredential);
     setUser(loggedInUser);
+    writeCachedUser(loggedInUser);
     analytics.setUserId(loggedInUser._id);
     analytics.setUserProperty("login_type", "google");
     analytics.track(isNewUser ? "signup" : "login", { method: "google", user_id: loggedInUser._id });
@@ -86,6 +146,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       const { data } = await api.loginWithCredentials({ identifier, password });
       if (data.token) await api.saveNativeToken(data.token);
       setUser(data.user);
+      writeCachedUser(data.user);
       analytics.setUserId(data.user._id);
       analytics.setUserProperty("login_type", "email");
       analytics.track("login", { method: "credentials", user_id: data.user._id });
@@ -97,6 +158,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const loginAfterRegister = useCallback(async (user: User, token?: string) => {
     if (token) await api.saveNativeToken(token);
     setUser(user);
+    writeCachedUser(user);
     analytics.setUserId(user._id);
     analytics.setUserProperty("login_type", "email");
     analytics.track("signup", { method: "credentials", user_id: user._id });
@@ -110,16 +172,13 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     setUser(null);
     // Clear dashboard cache and liked songs so fresh data loads on next login
     // and previous user's liked songs never bleed through after logout.
-    try {
-      for (const key of Object.keys(sessionStorage)) {
-        if (key.startsWith("ss_dashboard_")) sessionStorage.removeItem(key);
-      }
-      localStorage.removeItem("ss_liked");
-      clearLocalRecentlyPlayed();
-    } catch {}
+    clearSessionCaches();
   }, []);
 
-  const updateUser = useCallback((u: User) => setUser(u), []);
+  const updateUser = useCallback((u: User) => {
+    setUser(u);
+    writeCachedUser(u);
+  }, []);
 
   const value: AuthContextType = useMemo(
     () => ({

@@ -1,6 +1,7 @@
 import { useState, useEffect } from "react";
 import { Sparkles } from "lucide-react";
 import { getDailyMix } from "../../api/backend";
+import { useAuth } from "../../auth/AuthContext";
 import { SongCard } from "../cards/SongCard";
 
 interface DailyMixProps {
@@ -9,24 +10,54 @@ interface DailyMixProps {
   onPlay: (song: any, queue: any[]) => void;
 }
 
+const getDailyMixCacheKey = (userId?: string) => {
+  const today = new Date().toISOString().split("T")[0];
+  return `ss_dailymix_v1_${userId || "guest"}_${today}`;
+};
+
+const readCachedDailyMix = (key: string): any[] => {
+  try {
+    const raw = localStorage.getItem(key);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+};
+
 export const DailyMix = ({ currentSong, isPlaying, onPlay }: DailyMixProps) => {
-  const [songs, setSongs] = useState<any[]>([]);
-  const [loading, setLoading] = useState(true);
+  const { user } = useAuth();
+  const cacheKey = getDailyMixCacheKey(user?._id);
+
+  const [songs, setSongs] = useState<any[]>(() => readCachedDailyMix(cacheKey));
+  const [loading, setLoading] = useState(() => readCachedDailyMix(cacheKey).length === 0);
   const [failed, setFailed] = useState(false);
 
   useEffect(() => {
+    const cached = readCachedDailyMix(cacheKey);
+    if (cached.length > 0) {
+      setSongs(cached);
+      setLoading(false);
+      setFailed(false);
+    }
+
     let cancelled = false;
     getDailyMix()
       .then((res) => {
         if (cancelled) return;
         if (res && res.success && Array.isArray(res.songs) && res.songs.length > 0) {
           setSongs(res.songs);
-        } else {
+          setFailed(false);
+          try {
+            localStorage.setItem(cacheKey, JSON.stringify(res.songs));
+          } catch {}
+        } else if (cached.length === 0) {
           setFailed(true);
         }
       })
       .catch(() => {
-        if (!cancelled) setFailed(true);
+        if (!cancelled && cached.length === 0) setFailed(true);
       })
       .finally(() => {
         if (!cancelled) setLoading(false);
@@ -35,7 +66,7 @@ export const DailyMix = ({ currentSong, isPlaying, onPlay }: DailyMixProps) => {
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [cacheKey]);
 
   if (loading) {
     return (

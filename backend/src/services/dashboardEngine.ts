@@ -82,31 +82,43 @@ function getGreeting(name: string): {
 }
 
 // ─── MAIN DASHBOARD BUILDER ─────────────────────────────────────────────────
+const DASHBOARD_STALE_TTL_SEC = 3600; // 1 hour persisted for SWR
+
 export async function buildDashboard(
   userId: string,
   userName: string,
 ): Promise<DashboardResponse> {
   const isGuest = userId === "guest";
   const cacheKey = `dashboard:${userId}`;
-  const isDev = process.env.NODE_ENV !== "production";
 
-  if (!isDev) {
-    const cached = await redisGet(cacheKey);
-    if (cached) {
-      try {
-        const parsed = JSON.parse(cached);
-        const ttl = isGuest ? 30 * 60 * 1000 : 90 * 1000;
-        if (Date.now() - parsed.generatedAt < ttl) {
-          return parsed;
-        }
-      } catch {
-        /* ignore */
+  const cached = await redisGet(cacheKey);
+  if (cached) {
+    try {
+      const parsed = JSON.parse(cached) as DashboardResponse;
+      const ageMs = Date.now() - (parsed.generatedAt || 0);
+      const freshMs = isGuest ? 30 * 60 * 1000 : 120 * 1000;
+      const staleMs = DASHBOARD_STALE_TTL_SEC * 1000;
+
+      if (ageMs < freshMs) {
+        return parsed;
       }
+
+      // Stale-while-revalidate: serve immediately and refresh in background
+      if (ageMs < staleMs) {
+        cache
+          .singleFlight(`bg:${cacheKey}`, () =>
+            computeDashboard(userId, userName, isGuest, cacheKey),
+          )
+          .catch(() => {});
+        return parsed;
+      }
+    } catch {
+      /* ignore corrupt cache */
     }
   }
 
   return cache.singleFlight(cacheKey, () =>
-    computeDashboard(userId, userName, isGuest, cacheKey, isDev),
+    computeDashboard(userId, userName, isGuest, cacheKey),
   );
 }
 
@@ -115,7 +127,6 @@ async function computeDashboard(
   userName: string,
   isGuest: boolean,
   cacheKey: string,
-  isDev: boolean,
 ): Promise<DashboardResponse> {
 
   // Run independent database queries in parallel
@@ -259,7 +270,8 @@ async function computeDashboard(
           Array.from(globalExcludeIds),
           45,
           userDoc?.preferences,
-          userId
+          userId,
+          { likedSongs: userDoc?.likedSongs, playlists },
         ),
       ]);
 
@@ -344,11 +356,8 @@ async function computeDashboard(
     generatedAt: Date.now(),
   };
 
-  // Cache guest dashboards for 30 min and auth dashboards for 90s (invalidated on play/like/playlist mutations)
-  if (!isDev) {
-    const ttlSec = isGuest ? 1800 : 90;
-    await redisSet(cacheKey, JSON.stringify(response), ttlSec).catch(() => {});
-  }
+  // Cache dashboard payload for SWR across both dev & prod (invalidated on play/like/playlist mutations)
+  await redisSet(cacheKey, JSON.stringify(response), DASHBOARD_STALE_TTL_SEC).catch(() => {});
 
   return response;
 }
