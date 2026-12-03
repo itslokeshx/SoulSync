@@ -4,5 +4,5 @@
   "exe_url": "https://sourceforge.net/projects/soulsync/files/v5.2.0/SoulSync_5.2.0.exe/download",
   "deb_url": "https://sourceforge.net/projects/soulsync/files/v5.2.0/SoulSync_5.2.0.deb/download",
   "mandatory": false,
-  "changelog": "• SoulSync 2026 Wrapped: Full-screen interactive Profile experience with 3D Sonic Orb, stats insights, and shareable receipt.\n• Silent OTA Live Updates & Native Android Push: Faster app updates and real-time announcement notifications.\n• Instant Dashboard & Performance Pass: Persisted SWR caching, sub-second feed loading, and optimized playback stability."
+  "changelog": "• SoulSync 2026 Wrapped: Full-screen interactive story deck on Profile with 3D Sonic Orb, deep 2026 stats, persona insights, and shareable receipt.\n• Silent OTA Live Updates & Native Push (New Base APK): Background web UI updates via @capgo/capacitor-updater and native Android notifications from Admin.\n• Instant Dashboard & Resilience: Persisted SWR caching (0ms revisit paint), L1/Redis caching, fast-fail wrapper breakers, SongCatalog fallback, and gzip/DB optimizations.\n• Audio, Search & UX: In-house JioSaavn decryption, track-switch AbortController guards, lazy-loaded modals, and improved importer & lossless resolution."
 }
